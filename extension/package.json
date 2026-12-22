@@ -7,7 +7,7 @@
     "build": "tsc -p tsconfig.json",
     "watch": "tsc -p tsconfig.json --watch",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "tsc -p tsconfig.json && node --test test/classify.test.mjs"
+    "test": "tsc -p tsconfig.json && node --test test/classify.test.mjs test/registry.test.mjs"
   },
   "devDependencies": {
     "@types/chrome": "^0.0.287",

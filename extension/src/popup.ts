@@ -479,8 +479,30 @@ function renderPrefs(): void {
   const verbose = need<HTMLInputElement>('debug-verbose');
   verbose.addEventListener('change', () => {
     void (async () => {
-      await send({ kind: 'setVerbose', on: verbose.checked });
+      const wanted = verbose.checked;
+      verbose.disabled = true;
+      try {
+        const result = await send<{ verbose: boolean }>({
+          kind: 'setVerbose',
+          on: wanted,
+        });
+        // Trust the worker's answer rather than the local guess: if the write
+        // did not take, the checkbox should show that rather than lie.
+        verbose.checked = result.verbose;
+        if (state) state.verbose = result.verbose;
+      } catch (e) {
+        verbose.checked = !wanted;
+        const health = need<HTMLDivElement>('debug-health');
+        health.classList.add('is-bad');
+        health.replaceChildren(
+          el('div', 'health__verdict', 'Could not change that setting'),
+          el('p', 'health__detail', e instanceof Error ? e.message : String(e)),
+        );
+      } finally {
+        verbose.disabled = false;
+      }
       await refresh();
+      renderDebug();
     })();
   });
 
@@ -569,7 +591,12 @@ function renderDebug(): void {
   const observations = state?.observations ?? [];
   const elsewhere = state?.otherTabObservations ?? [];
 
-  need<HTMLInputElement>('debug-verbose').checked = state?.verbose ?? false;
+  const verboseBox = need<HTMLInputElement>('debug-verbose');
+  // The 2s poll must not fight the user: only adopt the stored value when the
+  // checkbox is not the thing being clicked.
+  if (document.activeElement !== verboseBox) {
+    verboseBox.checked = state?.verbose ?? false;
+  }
 
   // The health panel answers the only question that matters first: are the
   // listeners seeing anything at all?
@@ -587,6 +614,23 @@ function renderDebug(): void {
           'cannot see any of the page\u2019s network requests. Right-click the ' +
           'extension icon, open "This can read and change site data", and choose ' +
           '"On all sites". Then reload the page.',
+      ),
+    );
+    return;
+  }
+
+  if (stats?.storageError) {
+    health.classList.add('is-bad');
+    health.appendChild(
+      el('div', 'health__verdict', 'Detections are not being saved'),
+    );
+    health.appendChild(el('p', 'health__detail', stats.storageError));
+    health.appendChild(
+      el(
+        'p',
+        'health__detail',
+        'Anything found is lost when the extension worker restarts, which is ' +
+          'why this view can look empty while the page is playing.',
       ),
     );
     return;
@@ -802,8 +846,30 @@ function wireUp(): void {
   const verbose = need<HTMLInputElement>('debug-verbose');
   verbose.addEventListener('change', () => {
     void (async () => {
-      await send({ kind: 'setVerbose', on: verbose.checked });
+      const wanted = verbose.checked;
+      verbose.disabled = true;
+      try {
+        const result = await send<{ verbose: boolean }>({
+          kind: 'setVerbose',
+          on: wanted,
+        });
+        // Trust the worker's answer rather than the local guess: if the write
+        // did not take, the checkbox should show that rather than lie.
+        verbose.checked = result.verbose;
+        if (state) state.verbose = result.verbose;
+      } catch (e) {
+        verbose.checked = !wanted;
+        const health = need<HTMLDivElement>('debug-health');
+        health.classList.add('is-bad');
+        health.replaceChildren(
+          el('div', 'health__verdict', 'Could not change that setting'),
+          el('p', 'health__detail', e instanceof Error ? e.message : String(e)),
+        );
+      } finally {
+        verbose.disabled = false;
+      }
       await refresh();
+      renderDebug();
     })();
   });
 

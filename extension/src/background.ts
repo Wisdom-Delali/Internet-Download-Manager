@@ -420,8 +420,10 @@ async function handleUiMessage(
       return rescan(msg.tabId);
 
     case 'setVerbose':
-      registry.setVerbose(msg.on);
-      return null;
+      // Awaited, so the reply means the flag is stored. Replying early let the
+      // popup read back the old value and flip its own checkbox off again.
+      await registry.setVerbose(msg.on);
+      return { verbose: registry.verbose };
 
     default:
       throw new Error(`unknown message: ${JSON.stringify(msg)}`);

@@ -11,8 +11,19 @@ import type {
  * registry without bound. */
 const MAX_ITEMS_PER_TAB = 60;
 
-/** How many URLs we remember request headers for. */
-const MAX_HEADER_ENTRIES = 400;
+/**
+ * How many URLs we remember request headers for.
+ *
+ * Kept deliberately small. Each entry can carry a site's full Cookie header,
+ * which on a large site runs to several kilobytes, and all of this is written
+ * to session storage. Hundreds of them overflow the quota, at which point
+ * every write fails and nothing persists at all.
+ */
+const MAX_HEADER_ENTRIES = 60;
+
+/** Largest single header set worth keeping. One absurdly large cookie should
+ * not be allowed to consume the whole storage budget. */
+const MAX_HEADER_BYTES = 8 * 1024;
 
 /** Headers worth forwarding. Everything else is either noise or something the
  * companion's transport must own. Cookie and Authorization are the two that
@@ -70,15 +81,13 @@ export interface TabMedia {
 export type { DetectStats, Observation };
 
 /** Cap on remembered observations per tab. */
-const MAX_OBSERVATIONS = 300;
+const MAX_OBSERVATIONS = 200;
 
 interface Registry {
   tabs: Record<number, TabMedia>;
   headers: Record<string, ForwardedHeaders>;
   headerOrder: string[];
   stats: DetectStats;
-  /** When on, every response is recorded regardless of classification. */
-  verbose: boolean;
 }
 
 const emptyStats = (): DetectStats => ({
@@ -89,6 +98,7 @@ const emptyStats = (): DetectStats => ({
   lastEventAt: 0,
   workerStartedAt: Date.now(),
   listenerError: '',
+  storageError: '',
 });
 
 const empty = (): Registry => ({
@@ -96,8 +106,23 @@ const empty = (): Registry => ({
   headers: {},
   headerOrder: [],
   stats: emptyStats(),
-  verbose: false,
 });
+
+/**
+ * Storage is split across two keys rather than one.
+ *
+ * Request headers and page observations have very different sizes and
+ * lifetimes, and writing them together means an overflow caused by one
+ * silently destroys the other. Keeping them apart also means a quota failure
+ * on the larger key still leaves the smaller one working.
+ */
+const KEY_TABS = 'idm:tabs';
+const KEY_HEADERS = 'idm:headers';
+
+/** The verbose flag is a setting, not page data, so it lives in local storage
+ * where it survives a browser restart and cannot be lost to a session-storage
+ * quota failure. */
+const KEY_VERBOSE = 'idm:verbose';
 
 const emptyTab = (): TabMedia => ({ items: [], manifests: [], observations: [] });
 
@@ -113,38 +138,93 @@ export class MediaRegistry {
   private data: Registry = empty();
   private hydrated = false;
   private flushTimer: number | null = null;
+  private verboseFlag = false;
 
   async hydrate(): Promise<void> {
     if (this.hydrated) return;
-    try {
-      const stored = await chrome.storage.session.get('registry');
-      const r = stored['registry'] as Registry | undefined;
-      if (r && typeof r === 'object' && r.tabs) {
-        this.data = {
-          tabs: r.tabs,
-          headers: r.headers ?? {},
-          headerOrder: r.headerOrder ?? [],
-          // Counters are per worker lifetime: carrying them across a restart
-          // would misrepresent "nothing has happened since the worker woke".
-          stats: emptyStats(),
-          verbose: r.verbose ?? false,
-        };
-      }
-    } catch {
-      // A failed hydrate costs the user a rescan, nothing more.
-      this.data = empty();
-    }
     this.hydrated = true;
+    this.data = empty();
+
+    try {
+      const stored = await chrome.storage.session.get([KEY_TABS, KEY_HEADERS]);
+      const tabs = stored[KEY_TABS] as Registry['tabs'] | undefined;
+      const headers = stored[KEY_HEADERS] as
+        | { headers: Record<string, ForwardedHeaders>; order: string[] }
+        | undefined;
+      if (tabs && typeof tabs === 'object') this.data.tabs = tabs;
+      if (headers && typeof headers === 'object') {
+        this.data.headers = headers.headers ?? {};
+        this.data.headerOrder = headers.order ?? [];
+      }
+    } catch (e) {
+      // A failed hydrate costs the user a rescan, nothing more, but it must
+      // not be invisible: it is the same failure mode as a failed write.
+      this.data.stats.storageError = describeStorageError(e);
+    }
+
+    try {
+      const local = await chrome.storage.local.get(KEY_VERBOSE);
+      this.verboseFlag = local[KEY_VERBOSE] === true;
+    } catch {
+      this.verboseFlag = false;
+    }
   }
 
-  /** Writes through on a short debounce: detection fires in bursts and each
-   * write is a structured clone. */
+  /**
+   * Writes through on a short debounce: detection fires in bursts and each
+   * write is a structured clone.
+   *
+   * Failures are recorded rather than swallowed. A silently failing write is
+   * indistinguishable from a working one until the worker restarts and every
+   * detection turns out to have been lost, which is exactly the bug this
+   * replaces.
+   */
   private scheduleFlush(): void {
     if (this.flushTimer !== null) return;
     this.flushTimer = setTimeout(() => {
       this.flushTimer = null;
-      void chrome.storage.session.set({ registry: this.data }).catch(() => {});
+      void this.flush();
     }, 60) as unknown as number;
+  }
+
+  async flush(): Promise<void> {
+    // Shed progressively: the diagnostics log is the largest thing held and
+    // the least important, so it is given up before the detected media is.
+    // Giving up entirely would mean a single heavy page permanently disables
+    // persistence, which is the failure this replaces.
+    const budgets = [Infinity, 50, 20, 5, 0];
+    let lastError = '';
+
+    for (const budget of budgets) {
+      if (budget !== Infinity) this.trimObservations(budget);
+      try {
+        await chrome.storage.session.set({ [KEY_TABS]: this.data.tabs });
+        this.data.stats.storageError = '';
+        lastError = '';
+        break;
+      } catch (e) {
+        lastError = describeStorageError(e);
+      }
+    }
+    if (lastError) this.data.stats.storageError = lastError;
+
+    try {
+      await chrome.storage.session.set({
+        [KEY_HEADERS]: { headers: this.data.headers, order: this.data.headerOrder },
+      });
+    } catch {
+      // Headers are a convenience: losing them costs credential forwarding
+      // after a worker restart, not correctness.
+    }
+  }
+
+  /** Caps every tab's observation log, used to recover from a full store. */
+  private trimObservations(keep: number): void {
+    for (const tab of Object.values(this.data.tabs)) {
+      if (tab.observations && tab.observations.length > keep) {
+        tab.observations = keep === 0 ? [] : tab.observations.slice(-keep);
+      }
+    }
   }
 
   /** Records the headers Chrome used for a request, so the companion can reuse
@@ -156,6 +236,15 @@ export class MediaRegistry {
       if (FORWARDABLE.has(h.name.toLowerCase())) picked[h.name] = h.value;
     }
     if (Object.keys(picked).length === 0) return;
+
+    // A single enormous cookie should not be able to exhaust the quota.
+    let weight = 0;
+    for (const [k, v] of Object.entries(picked)) weight += k.length + v.length;
+    if (weight > MAX_HEADER_BYTES) {
+      delete picked['Cookie'];
+      delete picked['cookie'];
+      if (Object.keys(picked).length === 0) return;
+    }
 
     if (!(url in this.data.headers)) {
       this.data.headerOrder.push(url);
@@ -231,12 +320,16 @@ export class MediaRegistry {
   }
 
   get verbose(): boolean {
-    return this.data.verbose;
+    return this.verboseFlag;
   }
 
-  setVerbose(on: boolean): void {
-    this.data.verbose = on;
-    this.scheduleFlush();
+  /**
+   * Persists the verbose flag and resolves only once it is stored, so the
+   * popup never reads back a value the write had not yet reached.
+   */
+  async setVerbose(on: boolean): Promise<void> {
+    this.verboseFlag = on;
+    await chrome.storage.local.set({ [KEY_VERBOSE]: on });
   }
 
   /** Observations across every tab, newest first, for when a request was
@@ -501,4 +594,13 @@ export function itemFromDom(
     tabId,
     detectedAt: Date.now(),
   };
+}
+
+/** Turns a storage rejection into something the Scan view can show. */
+function describeStorageError(e: unknown): string {
+  const message = e instanceof Error ? e.message : String(e);
+  if (/quota/i.test(message)) {
+    return `Session storage is full, so detections were being lost: ${message}`;
+  }
+  return `Could not save detection state: ${message}`;
 }

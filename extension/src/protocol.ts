@@ -240,6 +240,9 @@ export interface DetectStats {
   lastEventAt: number;
   workerStartedAt: number;
   listenerError: string;
+  /** Set when saving detection state failed, which silently loses everything
+   * recorded since the worker started. */
+  storageError: string;
 }
 
 /** The popup's whole view, assembled by the service worker. */
