@@ -134,6 +134,8 @@ export class CompanionPort {
     version: string;
     defaultSaveDir: string;
     maxConnections: number;
+    hasFFmpeg: boolean;
+    ffmpegPath: string;
   }> {
     return this.request('ping', {}, 8_000);
   }

@@ -7,6 +7,7 @@ import {
 } from './detect.js';
 import type {
   DownloadSnapshot,
+  StreamProbe,
   HistoryEntry,
   HostEvent,
   MediaItem,
@@ -125,10 +126,34 @@ async function handleResponse(
 
   await registry.hydrate();
 
+  let pageUrlForManifest = '';
+  let tabTitleForManifest = '';
   if (hit.manifest) {
-    // HLS and DASH are out of scope for this release. Recording the manifest
-    // lets the popup say that plainly instead of appearing to find nothing.
+    // A manifest is a candidate in its own right: the segments behind it are
+    // the video. It is listed separately from direct files because picking one
+    // requires choosing a quality first.
     registry.addManifest(details.tabId, details.url);
+    try {
+      const tab = await chrome.tabs.get(details.tabId);
+      pageUrlForManifest = tab.url ?? '';
+      tabTitleForManifest = tab.title ?? '';
+    } catch {
+      // The tab closed between the response and now.
+    }
+    registry.add(details.tabId, {
+      id: itemId(details.tabId, details.url),
+      url: details.url,
+      kind: 'stream',
+      mime: mime.split(';')[0]!.trim(),
+      size: null,
+      title: tabTitleForManifest || hit.filename,
+      filename: hit.filename,
+      source: 'network',
+      pageUrl: pageUrlForManifest,
+      tabId: details.tabId,
+      detectedAt: Date.now(),
+    });
+    updateBadge();
     return;
   }
 
@@ -211,6 +236,12 @@ async function handleUiMessage(
 
     case 'start':
       return startDownload(msg.itemId);
+
+    case 'probeStream':
+      return probeStream(msg.itemId);
+
+    case 'startStream':
+      return startStream(msg.itemId, msg.renditionId);
 
     case 'pause':
       return syncAfter(port.request('pause', { downloadId: msg.downloadId }));
@@ -306,6 +337,58 @@ async function startDownload(id: string): Promise<DownloadSnapshot> {
   else downloads.push(snap);
   updateBadge();
   return snap;
+}
+
+/**
+ * Asks the companion what qualities a manifest offers. This is deliberately
+ * on demand rather than automatic: probing a master playlist fetches one media
+ * playlist per variant, which on a stream with twenty renditions is twenty
+ * extra requests nobody asked for.
+ */
+async function probeStream(id: string): Promise<StreamProbe> {
+  const item = registry.findItemAnywhere(id);
+  if (!item) throw new Error('that item is no longer in the list; rescan the page');
+
+  const probe = await port.request<StreamProbe>('probeStream', {
+    url: item.url,
+    headers: registry.headersFor(item.url),
+  });
+  if (probe.manifest.refusal) {
+    throw new Error(probe.manifest.refusal);
+  }
+  return probe;
+}
+
+async function startStream(id: string, renditionId: string): Promise<DownloadSnapshot> {
+  const item = registry.findItemAnywhere(id);
+  if (!item) throw new Error('that item is no longer in the list; rescan the page');
+
+  const snap = await port.request<DownloadSnapshot>('startStream', {
+    id: `${item.id}-${Date.now().toString(36)}`,
+    manifestUrl: item.url,
+    renditionId,
+    headers: registry.headersFor(item.url),
+    filename: titleToFilename(item.title || item.filename),
+    connections: prefs?.connections ?? 0,
+  });
+  const at = downloads.findIndex((d) => d.id === snap.id);
+  if (at >= 0) downloads[at] = snap;
+  else downloads.push(snap);
+  updateBadge();
+  return snap;
+}
+
+/**
+ * Turns a page title into a usable base filename. A stream has no filename of
+ * its own worth using, since the manifest is almost always called master.m3u8
+ * or index.mpd, so the page's title is the only human-meaningful name.
+ */
+function titleToFilename(title: string): string {
+  const cleaned = title
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned.slice(0, 120) || 'stream';
 }
 
 /** Assembles everything the popup renders in one round trip. */

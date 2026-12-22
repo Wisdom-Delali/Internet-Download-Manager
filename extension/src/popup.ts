@@ -1,5 +1,7 @@
 import type {
   DownloadSnapshot,
+  Rendition,
+  StreamProbe,
   HistoryEntry,
   MediaItem,
   Prefs,
@@ -129,25 +131,29 @@ let state: FullState | null = null;
 function renderMedia(): void {
   const list = need<HTMLUListElement>('media-list');
   const emptyNote = need<HTMLParagraphElement>('media-empty');
-  const manifestNote = need<HTMLDivElement>('manifest-note');
+  const ffmpegNote = need<HTMLDivElement>('ffmpeg-note');
   list.replaceChildren();
 
   const items = state?.items ?? [];
-  const manifests = state?.manifests ?? [];
 
-  manifestNote.hidden = manifests.length === 0 || items.length > 0;
+  // The ffmpeg warning is only worth showing when a stream is actually on
+  // offer; it is irrelevant to a direct file download.
+  const hasStream = items.some((i) => i.kind === 'stream');
+  ffmpegNote.hidden = !hasStream || state?.companion?.hasFFmpeg !== false;
 
   if (items.length === 0) {
     emptyNote.hidden = false;
     emptyNote.textContent =
-      manifests.length > 0
-        ? 'No directly downloadable media on this page.'
-        : 'No media detected yet. Start playback, then scan the page again.';
+      'No media detected yet. Start playback, then scan the page again.';
     return;
   }
   emptyNote.hidden = true;
 
   for (const item of items) {
+    if (item.kind === 'stream') {
+      list.appendChild(streamRow(item));
+      continue;
+    }
     const start = button(
       'Download',
       () => void startDownload(item, start),
@@ -162,6 +168,138 @@ function renderMedia(): void {
       ),
     );
   }
+}
+
+/** Qualities already fetched, so reopening a picker is instant and does not
+ * re-probe the manifest. */
+const probeCache = new Map<string, StreamProbe>();
+
+/**
+ * A stream row starts collapsed with a single button. Probing a master
+ * playlist costs one request per quality, so it happens only when the user
+ * asks to see the qualities.
+ */
+function streamRow(item: MediaItem): HTMLLIElement {
+  const li = row('str', item.title || item.filename, ['HLS or DASH stream'], []);
+  const actions = li.querySelector('.item__actions') as HTMLElement;
+
+  const panel = el('div', 'picker');
+  panel.hidden = true;
+  li.appendChild(panel);
+
+  const show = button(
+    'Qualities',
+    () => void openPicker(),
+    'btn--primary',
+  );
+  actions.appendChild(show);
+
+  async function openPicker(): Promise<void> {
+    if (!panel.hidden) {
+      panel.hidden = true;
+      show.textContent = 'Qualities';
+      return;
+    }
+    show.disabled = true;
+    show.textContent = 'Reading';
+    try {
+      let probe = probeCache.get(item.id);
+      if (!probe) {
+        probe = await send<StreamProbe>({ kind: 'probeStream', itemId: item.id });
+        probeCache.set(item.id, probe);
+      }
+      renderPicker(panel, item, probe);
+      panel.hidden = false;
+      show.textContent = 'Hide';
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      panel.replaceChildren(el('p', 'picker__error', message));
+      panel.hidden = false;
+      show.textContent = 'Qualities';
+    } finally {
+      show.disabled = false;
+    }
+  }
+
+  return li;
+}
+
+function renderPicker(panel: HTMLElement, item: MediaItem, probe: StreamProbe): void {
+  panel.replaceChildren();
+
+  if (probe.renditions.length === 0) {
+    panel.appendChild(el('p', 'picker__error', 'This stream offers nothing downloadable.'));
+    return;
+  }
+
+  const select = el('select', 'picker__select');
+  for (const r of probe.renditions) {
+    const option = el('option');
+    option.value = r.id;
+    option.textContent = renditionLabel(r);
+    select.appendChild(option);
+  }
+  // The list arrives highest quality first, so the default is the best.
+  select.selectedIndex = 0;
+  panel.appendChild(select);
+
+  // Muxing a separate audio track needs ffmpeg. Saying so before the download
+  // starts is better than failing after the user has waited.
+  const needsMux = probe.renditions.some((r) => r.audioId);
+  if (!probe.hasFFmpeg) {
+    panel.appendChild(
+      el(
+        'p',
+        'picker__warn',
+        needsMux
+          ? 'ffmpeg was not found. This stream keeps video and audio apart, so it cannot be combined. Install ffmpeg and reopen this.'
+          : 'ffmpeg was not found, so the download will be saved as raw segments rather than MP4.',
+      ),
+    );
+  }
+
+  const go = el('button', 'btn btn--sm btn--primary');
+  go.type = 'button';
+  go.textContent = 'Download';
+  go.disabled = !probe.hasFFmpeg && needsMux;
+  go.addEventListener('click', () => {
+    void (async () => {
+      go.disabled = true;
+      go.textContent = 'Starting';
+      try {
+        await send<DownloadSnapshot>({
+          kind: 'startStream',
+          itemId: item.id,
+          renditionId: select.value,
+        });
+        switchView('queue');
+        await refresh();
+      } catch (e) {
+        go.disabled = false;
+        go.textContent = 'Download';
+        panel.appendChild(
+          el('p', 'picker__error', e instanceof Error ? e.message : String(e)),
+        );
+      }
+    })();
+  });
+  panel.appendChild(go);
+}
+
+function renditionLabel(r: Rendition): string {
+  const parts = [r.label];
+  if (r.estimatedBytes > 0) parts.push(`~${bytes(r.estimatedBytes)}`);
+  if (r.duration > 0) parts.push(duration(r.duration));
+  return parts.join(' \u00b7 ');
+}
+
+function duration(seconds: number): string {
+  const total = Math.round(seconds);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const sec = total % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
+  return `${m}:${String(sec).padStart(2, '0')}`;
 }
 
 async function startDownload(item: MediaItem, btn: HTMLButtonElement): Promise<void> {
@@ -242,17 +380,35 @@ function downloadRow(d: DownloadSnapshot): HTMLLIElement {
   }
 
   const meta: (string | null)[] = [];
+  const isStream = (d.segmentsTotal ?? 0) > 0;
+
   switch (d.state) {
     case 'running':
-      meta.push(
-        d.total > 0 ? `${bytes(d.received)} of ${bytes(d.total)}` : bytes(d.received),
-        rate(d.speed) || null,
-        eta(d.etaSeconds) || null,
-        d.segmented ? `${d.connections} connections` : 'single connection',
-      );
+      if (d.assembling) {
+        // The last byte has arrived; ffmpeg is joining the segments. On a long
+        // video this takes a visible moment and would otherwise look stalled.
+        meta.push('Joining segments', bytes(d.received));
+      } else if (isStream) {
+        meta.push(
+          `segment ${d.segmentsDone} of ${d.segmentsTotal}`,
+          bytes(d.received),
+          rate(d.speed) || null,
+        );
+      } else {
+        meta.push(
+          d.total > 0 ? `${bytes(d.received)} of ${bytes(d.total)}` : bytes(d.received),
+          rate(d.speed) || null,
+          eta(d.etaSeconds) || null,
+          d.segmented ? `${d.connections} connections` : 'single connection',
+        );
+      }
       break;
     case 'paused':
-      meta.push(`Paused at ${bytes(d.received)}`, d.total > 0 ? `of ${bytes(d.total)}` : null);
+      if (isStream) {
+        meta.push(`Paused at segment ${d.segmentsDone} of ${d.segmentsTotal}`);
+      } else {
+        meta.push(`Paused at ${bytes(d.received)}`, d.total > 0 ? `of ${bytes(d.total)}` : null);
+      }
       break;
     case 'completed':
       meta.push(bytes(d.received), d.segmented ? `${d.connections} connections` : 'single connection');
@@ -269,7 +425,7 @@ function downloadRow(d: DownloadSnapshot): HTMLLIElement {
   if (d.note && d.state !== 'error') meta.push(d.note);
 
   const li = row(
-    d.state === 'completed' ? 'ok' : d.state === 'error' ? '!' : 'dl',
+    d.state === 'completed' ? 'ok' : d.state === 'error' ? '!' : isStream ? 'str' : 'dl',
     d.filename,
     meta,
     actions,
@@ -279,7 +435,9 @@ function downloadRow(d: DownloadSnapshot): HTMLLIElement {
   if (d.state === 'running' || d.state === 'paused' || d.state === 'queued') {
     const track = el('div', 'progress');
     const fill = el('div', 'progress__fill');
-    if (d.percent >= 0) {
+    if (d.assembling) {
+      track.classList.add('progress--indeterminate');
+    } else if (d.percent >= 0) {
       fill.style.width = `${Math.min(100, Math.max(0, d.percent)).toFixed(1)}%`;
     } else {
       // Unknown total: show motion rather than a bar frozen at zero.

@@ -52,9 +52,21 @@ type Job struct {
 	probe  *Probe
 	st     *State
 
+	// plan is set instead of st for a stream download, which is addressed as
+	// an ordered list of segments rather than byte ranges over one resource.
+	plan       *streamPlan
+	streamNote string
+
 	received atomic.Int64
 	speed    atomic.Int64 // bytes per second, smoothed
 	total    atomic.Int64
+
+	// Segment counters for stream downloads. A stream's total size is not
+	// known until it is fetched, so progress is measured in segments, which is
+	// both accurate and honest.
+	segsDone   atomic.Int64
+	segsTotal  atomic.Int64
+	assembling atomic.Bool
 
 	cancel  context.CancelFunc
 	done    chan struct{}
@@ -76,7 +88,13 @@ type Snapshot struct {
 	Segmented   bool    `json:"segmented"`
 	Percent     float64 `json:"percent"`
 	ETASeconds  int64   `json:"etaSeconds"`
-	Note        string  `json:"note,omitempty"`
+	// Stream downloads only: progress measured in segments.
+	SegmentsDone  int64 `json:"segmentsDone,omitempty"`
+	SegmentsTotal int64 `json:"segmentsTotal,omitempty"`
+	// Assembling is true while segments are being joined and remuxed, which
+	// happens after the last byte arrives and can take a visible moment.
+	Assembling bool   `json:"assembling,omitempty"`
+	Note       string `json:"note,omitempty"`
 }
 
 func (j *Job) Snapshot() Snapshot {
@@ -98,6 +116,27 @@ func (j *Job) Snapshot() Snapshot {
 	if st != nil {
 		s.Connections = st.Connections
 		s.Segmented = len(st.Segments) > 1
+	}
+
+	if total := j.segsTotal.Load(); total > 0 {
+		// A stream: report progress by segments fetched. Its byte total is an
+		// estimate from the manifest's bitrate, so measuring against it would
+		// drift past 100% or stop short.
+		done := j.segsDone.Load()
+		s.SegmentsDone, s.SegmentsTotal = done, total
+		s.Percent = float64(done) / float64(total) * 100
+		s.Segmented = true
+		s.Note = j.streamNote
+		if j.assembling.Load() {
+			s.Assembling = true
+			s.Percent = 100
+		}
+		if s.Speed > 0 && s.Total > s.Received {
+			s.ETASeconds = (s.Total - s.Received) / s.Speed
+		} else {
+			s.ETASeconds = -1
+		}
+		return s
 	}
 	if pr != nil {
 		// Two separate things are worth saying, and either can apply on its

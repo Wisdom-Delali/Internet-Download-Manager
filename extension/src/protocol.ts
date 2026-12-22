@@ -5,7 +5,7 @@
 /** The registered native messaging host name. Must match the host manifest. */
 export const HOST_NAME = 'com.wudis.idm.companion';
 
-export type MediaKind = 'video' | 'audio' | 'unknown';
+export type MediaKind = 'video' | 'audio' | 'stream' | 'unknown';
 
 /** How a candidate came to our attention. */
 export type DetectionSource = 'network' | 'dom';
@@ -26,6 +26,43 @@ export interface MediaItem {
   pageUrl: string;
   tabId: number;
   detectedAt: number;
+}
+
+/** One quality level offered by a stream manifest. */
+export interface Rendition {
+  id: string;
+  type: 'muxed' | 'video' | 'audio';
+  label: string;
+  width: number;
+  height: number;
+  bandwidth: number;
+  codecs: string;
+  language?: string;
+  /** Set when this rendition needs a separate audio track muxed in, which
+   * requires ffmpeg. */
+  audioId?: string;
+  duration: number;
+  estimatedBytes: number;
+  container: string;
+}
+
+/** What a stream manifest turned out to be. */
+export interface StreamManifest {
+  url: string;
+  kind: 'hls' | 'dash';
+  live: boolean;
+  renditions: Rendition[];
+  /** Set when the stream cannot be downloaded at all; renditions is then
+   * unusable. Encryption and live streams are the two common causes. */
+  refusal?: string;
+}
+
+export interface StreamProbe {
+  manifest: StreamManifest;
+  /** The renditions a user may pick: audio-only tracks are excluded unless the
+   * stream has no video. */
+  renditions: Rendition[];
+  hasFFmpeg: boolean;
 }
 
 /** Request headers captured from the tab's own request for this URL. */
@@ -68,6 +105,12 @@ export interface DownloadSnapshot {
   /** -1 when the total is unknown. */
   percent: number;
   etaSeconds: number;
+  /** Stream downloads report progress in segments, since the byte total is
+   * only an estimate derived from the manifest's bitrate. */
+  segmentsDone?: number;
+  segmentsTotal?: number;
+  /** True while segments are being joined and remuxed, after the last byte. */
+  assembling?: boolean;
   /** Why the transfer was not segmented, when it was not. */
   note?: string;
 }
@@ -110,7 +153,9 @@ export type HostRequestType =
   | 'clearHistory'
   | 'getPrefs'
   | 'setPrefs'
-  | 'reveal';
+  | 'reveal'
+  | 'probeStream'
+  | 'startStream';
 
 export interface HostRequest {
   id: string;
@@ -143,6 +188,8 @@ export function isHostEvent(msg: unknown): msg is HostEvent {
 export type UiMessage =
   | { kind: 'getState'; tabId?: number }
   | { kind: 'start'; itemId: string }
+  | { kind: 'probeStream'; itemId: string }
+  | { kind: 'startStream'; itemId: string; renditionId: string }
   | { kind: 'pause'; downloadId: string }
   | { kind: 'resume'; downloadId: string }
   | { kind: 'cancel'; downloadId: string }
@@ -168,7 +215,13 @@ export interface DomMediaReport {
 /** The popup's whole view, assembled by the service worker. */
 export interface UiState {
   /** Null when the companion is unreachable. */
-  companion: { version: string; defaultSaveDir: string; maxConnections: number } | null;
+  companion: {
+    version: string;
+    defaultSaveDir: string;
+    maxConnections: number;
+    hasFFmpeg: boolean;
+    ffmpegPath: string;
+  } | null;
   companionError: string | null;
   items: MediaItem[];
   downloads: DownloadSnapshot[];

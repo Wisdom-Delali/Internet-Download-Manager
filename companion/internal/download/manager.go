@@ -187,10 +187,30 @@ func (m *Manager) Resume(id string) (Snapshot, error) {
 	}
 
 	j.mu.Lock()
-	if j.st == nil {
+	plan := j.plan
+	if j.st == nil && plan == nil {
 		j.mu.Unlock()
 		return Snapshot{}, errors.New("this download has no saved state to resume from")
 	}
+
+	if plan != nil {
+		// A stream resumes from the segment files already on disk, so the
+		// counters are rebuilt from the working directory rather than kept.
+		conns := plan.Connections
+		if conns < 1 {
+			conns = DefaultConnections
+		}
+		j.done = make(chan struct{})
+		j.mu.Unlock()
+		j.segsDone.Store(0)
+		j.received.Store(0)
+
+		runCtx, cancel := context.WithCancel(context.Background())
+		j.cancel = cancel
+		go j.runStream(runCtx, m.client, m.emit, conns)
+		return j.Snapshot(), nil
+	}
+
 	// Recount from the sidecar rather than trusting the in-memory tally, which
 	// may be ahead of what was durably written.
 	var received int64
@@ -222,10 +242,13 @@ func (m *Manager) Cancel(id string) (Snapshot, error) {
 		<-j.done
 	} else {
 		j.mu.Lock()
-		st := j.st
+		st, plan := j.st, j.plan
 		j.mu.Unlock()
 		if st != nil {
 			st.Discard()
+		}
+		if plan != nil {
+			plan.discard()
 		}
 		j.received.Store(0)
 		m.emit(j.Snapshot())
@@ -241,6 +264,11 @@ func (m *Manager) Retry(ctx context.Context, id string) (Snapshot, error) {
 		return Snapshot{}, err
 	}
 	j.mu.Lock()
+	if j.plan != nil {
+		// A stream keeps its fetched segments, so a retry is simply a resume.
+		j.mu.Unlock()
+		return m.Resume(id)
+	}
 	st := j.st
 	hasPart := false
 	if st != nil {
@@ -292,8 +320,13 @@ func (m *Manager) Remove(id string) error {
 		}
 	}
 	j.mu.Lock()
-	if j.st != nil && j.State() != StateCompleted {
-		j.st.Discard()
+	if j.State() != StateCompleted {
+		if j.st != nil {
+			j.st.Discard()
+		}
+		if j.plan != nil {
+			j.plan.discard()
+		}
 	}
 	j.mu.Unlock()
 

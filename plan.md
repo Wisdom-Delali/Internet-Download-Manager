@@ -22,12 +22,16 @@ The MVP is built and working. See [README.md](README.md) to install and run it.
 | Queue with pause, resume, cancel, retry | Done |
 | History and preferences | Done |
 | Adaptive parallel downloading with fallback | Done, 1 to 16 connections |
-| HLS/DASH streams | **Cut from this release.** Detected and reported as unsupported |
+| HLS/DASH streams | Done. Quality picker, parallel segments, MP4 via ffmpeg |
+| Encrypted, DRM and live streams | Detected and refused with a stated reason |
 
-Verified by fifteen tests in `companion/internal/download` plus an end-to-end
-run over the real network: an 8-connection transfer is byte-identical to a
-single-connection one, pause and resume mid-transfer reassemble correctly, and
-a source that changes under a paused download is rejected rather than spliced.
+Verified by 49 tests plus end-to-end runs over the real network. For direct
+files: an 8-connection transfer is byte-identical to a single-connection one,
+pause and resume mid-transfer reassemble correctly, and a source that changes
+under a paused download is rejected rather than spliced. For streams: a real
+10-minute HLS stream downloads as 203 segments over 8 connections and remuxes
+to a valid MP4 that ffprobe confirms is 600 seconds of h264 and audio, and a
+paused stream resumes from the segments already on disk.
 
 ## Decisions taken
 
@@ -46,9 +50,13 @@ These were open questions in the first draft. They are settled.
   headers are stripped before the request leaves the companion.
 - **Connection limits.** Default 8, maximum 16, minimum 1 (which disables
   splitting). Files under 1 MiB are never split.
-- **Streams.** HLS and DASH are out of this release. They need manifest
-  parsing, rendition selection and remuxing, which is a second project of
-  comparable size to the first. Manifests are detected so the popup can say so.
+- **Streams.** HLS and DASH are supported. ffmpeg is detected on the user's
+  machine rather than bundled, which avoids both the 80 MB and the licensing
+  question; without it, streams still download as raw segments. Qualities are
+  listed with the highest preselected.
+- **Encrypted streams stay out.** AES-128 HLS, Widevine, PlayReady and
+  FairPlay are identified and refused by name. This is a deliberate boundary,
+  not a missing feature.
 - **Install.** A PowerShell script that builds the binary and writes the native
   messaging registration. No MSI for now.
 
@@ -73,11 +81,13 @@ Roughly in order of value for the effort.
    cannot open a native folder dialog, but the companion can.
 3. **Per-download bandwidth limits and a concurrent-download cap.** The queue
    currently starts everything at once.
-4. **HLS downloading**, if it earns its place: parse the manifest, let the user
-   pick a rendition, fetch segments in parallel, and remux to MP4. Requires
-   bundling ffmpeg, which brings roughly 80 MB and a licensing decision.
-5. **An installer** that registers the host without a PowerShell prompt.
+4. **An installer** that registers the host without a PowerShell prompt, and
+   that can offer to fetch ffmpeg.
+5. **Subtitle tracks.** HLS and DASH both carry them and both parsers already
+   see the tags; they are skipped rather than downloaded.
 6. **Checksum display** on completion, for users who want to verify a file.
+7. **Trim a stream to a time range**, which the segment list makes cheap: only
+   the segments covering the range need fetching.
 
 ## Known limits
 
@@ -88,5 +98,10 @@ Roughly in order of value for the effort.
   found until it does. The rescan button covers the DOM half of this.
 - A download whose server sends no `Content-Length` shows progress without a
   percentage, because there is no total to measure against.
+- Stream sizes shown before downloading are estimates from the manifest's
+  bitrate, so the finished file will not match them exactly.
+- A DASH representation using an addressing scheme the parser does not
+  implement is skipped; if every representation is skipped the manifest is
+  refused rather than partially downloaded.
 - The companion trusts the extension that Chrome launched it for. The native
   messaging registration names a single extension ID, which is the boundary.

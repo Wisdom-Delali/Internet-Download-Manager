@@ -28,11 +28,12 @@
       <section id="view-media" class="view is-active">
         <ul id="media-list" class="list"></ul>
         <p id="media-empty" class="empty" hidden></p>
-        <div id="manifest-note" class="notice notice--info" hidden>
-          <strong>Streaming media detected</strong>
+        <div id="ffmpeg-note" class="notice notice--info" hidden>
+          <strong>ffmpeg not found</strong>
           <p>
-            This page serves HLS or DASH video, which this release cannot
-            download. Direct media files are supported.
+            Streams download as raw segments without it, and a stream that
+            keeps video and audio apart cannot be combined at all. Install
+            ffmpeg and reopen this popup.
           </p>
         </div>
       </section>

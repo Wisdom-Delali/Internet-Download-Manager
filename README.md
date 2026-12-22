@@ -19,13 +19,17 @@ lands. They talk over Chrome Native Messaging.
 - Forwards the cookies and headers the tab itself used, so media behind a
   sign-in downloads rather than returning 403.
 - Preferences for save folder and connection count, plus download history.
+- **HLS and DASH streams.** Manifests are parsed, the available qualities are
+  listed with size estimates, and segments are fetched in parallel and remuxed
+  to MP4 with ffmpeg. Separate video and audio tracks are muxed together.
 
 ## What does not
 
-- **HLS and DASH streams.** Manifests are recognised and reported as
-  unsupported rather than silently ignored, but `.m3u8` and `.mpd` playback
-  cannot be downloaded in this release. See [plan.md](plan.md).
-- **DRM-protected or encrypted media.** Out of scope, deliberately.
+- **DRM-protected or encrypted media.** Widevine, PlayReady, FairPlay and
+  AES-128 HLS are detected and refused with a message saying so. Out of scope,
+  deliberately.
+- **Live streams.** A live manifest has no end, so there is nothing to finish
+  downloading. Detected and refused.
 - **`blob:` sources.** These name an object assembled inside the page, so there
   is nothing a separate process can fetch. They are skipped rather than listed
   and then failing.
@@ -35,6 +39,11 @@ lands. They talk over Chrome Native Messaging.
 
 Requires Windows 10 1809 or later and [Go](https://go.dev/dl/) to build the
 companion. Node is needed only if you change the extension's TypeScript.
+
+[ffmpeg](https://ffmpeg.org/download.html) is needed for stream downloads, to
+join segments into an MP4. Direct file downloads do not need it. If it is on
+PATH it is found automatically; the popup says so when it is missing.
+`winget install Gyan.FFmpeg` installs it.
 
 ```powershell
 # 1. Build the extension
@@ -68,13 +77,21 @@ Pick an item and press **Download**. The queue shows progress, speed and
 whether the transfer was split. A download that could not be split says why,
 which is usually that the server ignores `Range`.
 
+A stream shows **Qualities** instead. Pressing it reads the manifest and lists
+the available renditions, highest first, with an estimated size. Probing is on
+demand rather than automatic because a master playlist with twenty qualities
+costs twenty requests to enumerate. Stream progress is reported in segments
+rather than bytes, since a manifest states a bitrate rather than a size.
+
 ## Layout
 
 ```
 companion/            Go native messaging host
   cmd/idmhost/        entry point, message dispatch, CLI test modes
   internal/nm/        Chrome native messaging framing
-  internal/download/  probe, segment planner, workers, resume state
+  internal/download/  probe, segment planner, workers, resume state,
+                      stream jobs and ffmpeg remuxing
+  internal/stream/    HLS and DASH manifest parsing (no network, pure parsing)
   internal/store/     preferences and history
 extension/            Manifest V3 extension
   src/protocol.ts     the contract shared with the companion
@@ -92,10 +109,15 @@ The host runs standalone, which is the quickest way to check a stubborn URL:
 ```powershell
 companion\bin\idmhost.exe -probe https://example.com/video.mp4
 companion\bin\idmhost.exe -get https://example.com/video.mp4 -n 8 -o C:\Temp
+
+companion\bin\idmhost.exe -stream https://example.com/master.m3u8
+companion\bin\idmhost.exe -get-stream https://example.com/master.m3u8 -quality hls-3 -o C:\Temp
 ```
 
 `-probe` reports whether ranges are genuinely supported, the size, the
-validator, and if not segmentable, why not.
+validator, and if not segmentable, why not. `-stream` lists a manifest's
+qualities, or the reason it is refused, which is the quickest way to tell
+whether a page's video can be downloaded at all.
 
 ```powershell
 cd companion
@@ -122,6 +144,17 @@ The companion strips hop-by-hop headers and keeps `Range`, `If-Range` and
 `Accept-Encoding` under its own control. If a server still refuses, the probe
 retries with progressively fewer identifying headers and reports which set
 worked.
+
+**Streams are refused rather than half-handled.** Encryption, DRM and live
+manifests each produce a specific message naming the cause. A partially
+downloadable stream is worse than a refused one: it yields a file that looks
+right and does not play. For the same reason a rendition with separate audio
+will not start at all without ffmpeg, instead of silently saving a video with
+no sound.
+
+**Stream progress is counted in segments.** A manifest states a bitrate, not a
+size, so a byte total would be an estimate that drifts past 100% or stops
+short. Segments fetched against segments planned is exact.
 
 **The service worker's lifetime is borrowed from the port.** MV3 kills an idle
 worker after about 30 seconds. Downloads do not run in the worker, so this is

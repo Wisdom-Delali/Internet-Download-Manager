@@ -167,6 +167,16 @@ export class MediaRegistry {
     this.scheduleFlush();
   }
 
+  /** Replaces a stored item, used to attach a probe result to a stream. */
+  update(tabId: number, itemId: string, patch: Partial<MediaItem>): void {
+    const tab = this.data.tabs[tabId];
+    if (!tab) return;
+    const at = tab.items.findIndex((i) => i.id === itemId);
+    if (at < 0) return;
+    tab.items[at] = { ...tab.items[at]!, ...patch };
+    this.scheduleFlush();
+  }
+
   forTab(tabId: number): TabMedia {
     return this.data.tabs[tabId] ?? { items: [], manifests: [] };
   }
@@ -208,7 +218,7 @@ export function classify(
   const type = mime.split(';')[0]!.trim().toLowerCase();
 
   if (MANIFEST_EXTENSIONS.has(ext) || type.includes('mpegurl') || type.includes('dash+xml')) {
-    return { kind: 'video', filename, manifest: true };
+    return { kind: 'stream', filename, manifest: true };
   }
   if (looksLikeStreamSegment(parsed, size)) return null;
 
