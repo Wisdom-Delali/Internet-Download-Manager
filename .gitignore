@@ -1,0 +1,10 @@
+# Build output
+/companion/bin/
+/companion/*.exe
+/extension/dist/
+/extension/node_modules/
+
+# Local scratch
+*.idmpart
+*.idmpart.json
+*.log
