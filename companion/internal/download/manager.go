@@ -97,6 +97,14 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (Snapshot, error)
 		conns = 1
 	}
 
+	// The transfer must reuse whatever header set the probe found acceptable,
+	// not the original: if a Referer had to be dropped to get past hotlink
+	// protection, sending it again would fail every segment.
+	headers := probe.EffectiveHeaders
+	if headers == nil {
+		headers = req.Headers
+	}
+
 	st := &State{
 		Version:     StateVersion,
 		ID:          req.ID,
@@ -112,7 +120,7 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (Snapshot, error)
 	job := &Job{
 		ID:       req.ID,
 		URL:      probe.FinalURL,
-		Headers:  req.Headers,
+		Headers:  headers,
 		Dest:     dest,
 		Filename: name,
 		state:    StateQueued,

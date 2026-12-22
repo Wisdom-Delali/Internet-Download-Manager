@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Media Downloader</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="bar">
+      <nav class="tabs" role="tablist">
+        <button class="tab is-active" role="tab" data-view="media" aria-selected="true">Media</button>
+        <button class="tab" role="tab" data-view="queue" aria-selected="false">
+          Queue <span class="count" id="queue-count" hidden></span>
+        </button>
+        <button class="tab" role="tab" data-view="settings" aria-selected="false">Settings</button>
+      </nav>
+      <button class="icon-btn" id="rescan" title="Scan this page again" aria-label="Scan this page again">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.6 8a5.6 5.6 0 1 1-1.7-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M13.5 1.5v3.2h-3.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+    </header>
+
+    <div id="companion-warning" class="notice notice--error" hidden>
+      <strong>Companion unavailable</strong>
+      <p id="companion-warning-text"></p>
+    </div>
+
+    <main>
+      <section id="view-media" class="view is-active">
+        <ul id="media-list" class="list"></ul>
+        <p id="media-empty" class="empty" hidden></p>
+        <div id="manifest-note" class="notice notice--info" hidden>
+          <strong>Streaming media detected</strong>
+          <p>
+            This page serves HLS or DASH video, which this release cannot
+            download. Direct media files are supported.
+          </p>
+        </div>
+      </section>
+
+      <section id="view-queue" class="view">
+        <ul id="queue-list" class="list"></ul>
+        <p id="queue-empty" class="empty" hidden>Nothing in the queue.</p>
+      </section>
+
+      <section id="view-settings" class="view">
+        <form id="prefs-form" class="form">
+          <label class="field">
+            <span class="field__label">Save to</span>
+            <input type="text" id="pref-savedir" spellcheck="false" />
+            <span class="field__hint">Full path to a folder on this computer.</span>
+          </label>
+
+          <label class="field">
+            <span class="field__label">
+              Parallel connections <output id="pref-conns-out"></output>
+            </span>
+            <input type="range" id="pref-conns" min="1" max="16" step="1" />
+            <span class="field__hint">
+              Used only where the server supports byte ranges. 1 disables splitting.
+            </span>
+          </label>
+
+          <label class="check">
+            <input type="checkbox" id="pref-forward" />
+            <span>
+              Send this tab's cookies to the companion
+              <small>
+                Needed for media behind a sign-in. Turn off to download only
+                what is reachable without credentials.
+              </small>
+            </span>
+          </label>
+
+          <div class="form__actions">
+            <button type="submit" class="btn btn--primary">Save settings</button>
+            <span id="prefs-status" class="status" role="status"></span>
+          </div>
+        </form>
+
+        <div class="form__footer">
+          <h2 class="section-title">History</h2>
+          <ul id="history-list" class="list list--compact"></ul>
+          <p id="history-empty" class="empty" hidden>No completed downloads yet.</p>
+          <button type="button" class="btn btn--quiet" id="clear-history">Clear history</button>
+        </div>
+      </section>
+    </main>
+
+    <script type="module" src="dist/popup.js"></script>
+  </body>
+</html>

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -98,8 +99,20 @@ func (j *Job) Snapshot() Snapshot {
 		s.Connections = st.Connections
 		s.Segmented = len(st.Segments) > 1
 	}
-	if pr != nil && pr.Reason != "" && !s.Segmented {
-		s.Note = pr.Reason
+	if pr != nil {
+		// Two separate things are worth saying, and either can apply on its
+		// own: why the transfer is not split, and which headers had to be
+		// dropped before the server would answer. The second matters even on a
+		// fast segmented download, because it explains why a signed-in source
+		// may have come back as its public version.
+		var notes []string
+		if pr.Tried != "" {
+			notes = append(notes, "connected "+pr.Tried)
+		}
+		if pr.Reason != "" && !s.Segmented {
+			notes = append(notes, pr.Reason)
+		}
+		s.Note = strings.Join(notes, "; ")
 	}
 	if s.Total > 0 {
 		s.Percent = float64(s.Received) / float64(s.Total) * 100
@@ -234,6 +247,12 @@ func (j *Job) run(ctx context.Context, c *Client, emit func(Snapshot)) {
 				j.received.Store(0)
 				j.finish(StateError, err.Error()+" — retry to start it again", emit)
 				return
+			}
+			// A failure that committed no bytes has nothing to resume from, so
+			// its empty part file and sidecar are litter. Left in place they
+			// would also be adopted as a resumable job on the next start.
+			if j.received.Load() == 0 {
+				st.Discard()
 			}
 			j.finish(StateError, err.Error(), emit)
 			return

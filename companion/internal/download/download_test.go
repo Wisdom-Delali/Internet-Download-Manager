@@ -536,3 +536,111 @@ func TestCancelRemovesPartialData(t *testing.T) {
 		}
 	}
 }
+
+// TestProbeBacksOffWhenRefererIsRejected reproduces hotlink protection: the
+// server serves the file happily, but refuses any request carrying a Referer it
+// does not recognise. Forwarding the tab's headers verbatim would turn a
+// working download into a 403, so the probe must notice and retry without it.
+func TestProbeBacksOffWhenRefererIsRejected(t *testing.T) {
+	body := payload(3 << 20)
+	var sawRefererOnTransfer bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if ref := r.Header.Get("Referer"); ref != "" {
+			if r.Header.Get("Range") != "bytes=0-0" {
+				sawRefererOnTransfer = true
+			}
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.Header().Set("ETag", `"hotlink"`)
+		http.ServeContent(w, r, "f.mp4", time.Unix(1700000000, 0), bytes.NewReader(body))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	mgr := NewManager(nil)
+	snap := runToEnd(t, mgr, StartRequest{
+		ID:      "hotlink",
+		URL:     srv.URL + "/f.mp4",
+		SaveDir: dir,
+		Headers: Headers{
+			"Referer": "https://somewhere-else.test/page",
+			"Cookie":  "session=keepme",
+		},
+		Connections: 4,
+	})
+	if snap.State != StateCompleted {
+		t.Fatalf("state = %s, error = %s", snap.State, snap.Error)
+	}
+	if sawRefererOnTransfer {
+		t.Error("the transfer resent the Referer the probe had to drop")
+	}
+	if snap.Note == "" {
+		t.Error("the user should be told that headers were dropped to connect")
+	}
+	got, _ := os.ReadFile(snap.Dest)
+	if sum(got) != sum(body) {
+		t.Error("content mismatch after header backoff")
+	}
+}
+
+// TestProbeKeepsCookiesWhenTheyAreWhatWorks is the other side of the backoff:
+// a source that needs the cookie must not have it stripped.
+func TestProbeKeepsCookiesWhenTheyAreWhatWorks(t *testing.T) {
+	body := payload(3 << 20)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Cookie") != "session=secret" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.Header().Set("ETag", `"gated"`)
+		http.ServeContent(w, r, "g.mp4", time.Unix(1700000000, 0), bytes.NewReader(body))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	mgr := NewManager(nil)
+	snap := runToEnd(t, mgr, StartRequest{
+		ID:          "gated",
+		URL:         srv.URL + "/g.mp4",
+		SaveDir:     dir,
+		Headers:     Headers{"Cookie": "session=secret"},
+		Connections: 4,
+	})
+	if snap.State != StateCompleted {
+		t.Fatalf("a cookie-gated source must still download: state = %s, error = %s",
+			snap.State, snap.Error)
+	}
+	got, _ := os.ReadFile(snap.Dest)
+	if sum(got) != sum(body) {
+		t.Error("content mismatch on a cookie-gated source")
+	}
+}
+
+// TestFailedDownloadLeavesNoLitter guards the case where a job fails before
+// committing a byte: an empty part file would otherwise be adopted as a
+// resumable download on the next start.
+func TestFailedDownloadLeavesNoLitter(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	mgr := NewManager(nil)
+	snap := runToEnd(t, mgr, StartRequest{
+		ID: "doomed", URL: srv.URL + "/nope.mp4", SaveDir: dir, Connections: 4,
+	})
+	if snap.State != StateError {
+		t.Fatalf("expected an error, got %s", snap.State)
+	}
+	entries, _ := filepath.Glob(filepath.Join(dir, "*"))
+	if len(entries) != 0 {
+		t.Errorf("a failed download left files behind: %v", entries)
+	}
+	// And nothing should be adoptable from that directory.
+	if adopted := NewManager(nil).Adopt(dir); len(adopted) != 0 {
+		t.Errorf("a failed download left an adoptable job: %+v", adopted)
+	}
+}

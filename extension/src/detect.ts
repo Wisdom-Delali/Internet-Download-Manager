@@ -1,0 +1,285 @@
+import type {
+  DomMediaReport,
+  ForwardedHeaders,
+  MediaItem,
+  MediaKind,
+} from './protocol.js';
+
+/** Per-tab cap, so a page issuing hundreds of segment requests cannot grow the
+ * registry without bound. */
+const MAX_ITEMS_PER_TAB = 60;
+
+/** How many URLs we remember request headers for. */
+const MAX_HEADER_ENTRIES = 400;
+
+/** Headers worth forwarding. Everything else is either noise or something the
+ * companion's transport must own. Cookie and Authorization are the two that
+ * actually decide whether a gated media URL returns 200 or 403. */
+const FORWARDABLE = new Set([
+  'cookie',
+  'authorization',
+  'referer',
+  'origin',
+  'user-agent',
+  'accept',
+  'accept-language',
+  'x-csrf-token',
+  'x-xsrf-token',
+]);
+
+/** Extensions we treat as downloadable media when the MIME type is unhelpful,
+ * which is common for CDNs that serve everything as octet-stream. */
+const MEDIA_EXTENSIONS: Record<string, MediaKind> = {
+  mp4: 'video', m4v: 'video', webm: 'video', mkv: 'video', mov: 'video',
+  avi: 'video', flv: 'video', ogv: 'video', mpg: 'video', mpeg: 'video',
+  ts: 'video', m2ts: 'video', '3gp': 'video',
+  mp3: 'audio', m4a: 'audio', aac: 'audio', ogg: 'audio', oga: 'audio',
+  opus: 'audio', flac: 'audio', wav: 'audio', wma: 'audio',
+};
+
+/** Streaming manifests. Out of scope for this release, but recognised so the
+ * popup can say so rather than staying silently empty. */
+const MANIFEST_EXTENSIONS = new Set(['m3u8', 'mpd']);
+
+/** Segment requests from a stream: individually useless to download, and they
+ * arrive in the hundreds. Filtered out so they never reach the list. */
+function looksLikeStreamSegment(url: URL, size: number | null): boolean {
+  const path = url.pathname.toLowerCase();
+  if (/\bseg(ment)?[-_]?\d+/.test(path)) return true;
+  if (/\bchunk[-_]?\d+/.test(path)) return true;
+  if (/\/\d+\.(ts|m4s)$/.test(path)) return true;
+  if (path.endsWith('.m4s')) return true;
+  // A .ts under 4 MiB alongside a manifest is almost certainly a segment, not
+  // a standalone transport-stream file.
+  if (path.endsWith('.ts') && size !== null && size < 4 * 1024 * 1024) return true;
+  return false;
+}
+
+export interface TabMedia {
+  items: MediaItem[];
+  /** Manifest URLs seen on this tab, to explain the unsupported case. */
+  manifests: string[];
+}
+
+interface Registry {
+  tabs: Record<number, TabMedia>;
+  headers: Record<string, ForwardedHeaders>;
+  headerOrder: string[];
+}
+
+const empty = (): Registry => ({ tabs: {}, headers: {}, headerOrder: [] });
+
+/**
+ * The detection registry.
+ *
+ * It is held in memory and written through to chrome.storage.session, because
+ * an MV3 service worker is terminated when idle and module state goes with it.
+ * Session storage is cleared when the browser closes, which is the right
+ * lifetime for "what did I see on this tab".
+ */
+export class MediaRegistry {
+  private data: Registry = empty();
+  private hydrated = false;
+  private flushTimer: number | null = null;
+
+  async hydrate(): Promise<void> {
+    if (this.hydrated) return;
+    try {
+      const stored = await chrome.storage.session.get('registry');
+      const r = stored['registry'] as Registry | undefined;
+      if (r && typeof r === 'object' && r.tabs) {
+        this.data = { tabs: r.tabs, headers: r.headers ?? {}, headerOrder: r.headerOrder ?? [] };
+      }
+    } catch {
+      // A failed hydrate costs the user a rescan, nothing more.
+      this.data = empty();
+    }
+    this.hydrated = true;
+  }
+
+  /** Writes through on a short debounce: detection fires in bursts and each
+   * write is a structured clone. */
+  private scheduleFlush(): void {
+    if (this.flushTimer !== null) return;
+    this.flushTimer = setTimeout(() => {
+      this.flushTimer = null;
+      void chrome.storage.session.set({ registry: this.data }).catch(() => {});
+    }, 250) as unknown as number;
+  }
+
+  /** Records the headers Chrome used for a request, so the companion can reuse
+   * them. Kept as a bounded FIFO. */
+  rememberHeaders(url: string, headers: chrome.webRequest.HttpHeader[]): void {
+    const picked: ForwardedHeaders = {};
+    for (const h of headers) {
+      if (!h.name || h.value === undefined) continue;
+      if (FORWARDABLE.has(h.name.toLowerCase())) picked[h.name] = h.value;
+    }
+    if (Object.keys(picked).length === 0) return;
+
+    if (!(url in this.data.headers)) {
+      this.data.headerOrder.push(url);
+      while (this.data.headerOrder.length > MAX_HEADER_ENTRIES) {
+        const oldest = this.data.headerOrder.shift();
+        if (oldest !== undefined) delete this.data.headers[oldest];
+      }
+    }
+    this.data.headers[url] = picked;
+    this.scheduleFlush();
+  }
+
+  headersFor(url: string): ForwardedHeaders {
+    return this.data.headers[url] ?? {};
+  }
+
+  /** Adds a candidate, replacing any earlier entry for the same URL on the
+   * same tab so a reloaded page does not duplicate its media. */
+  add(tabId: number, item: MediaItem): void {
+    const tab = this.data.tabs[tabId] ?? { items: [], manifests: [] };
+    const existing = tab.items.findIndex((i) => i.url === item.url);
+    if (existing >= 0) {
+      // Prefer the richer record: a DOM hit carries a real title, a network
+      // hit carries a size. Merge rather than clobber.
+      const prev = tab.items[existing]!;
+      tab.items[existing] = {
+        ...prev,
+        ...item,
+        size: item.size ?? prev.size,
+        title: item.source === 'dom' ? item.title : prev.title || item.title,
+      };
+    } else {
+      tab.items.push(item);
+      if (tab.items.length > MAX_ITEMS_PER_TAB) {
+        tab.items.splice(0, tab.items.length - MAX_ITEMS_PER_TAB);
+      }
+    }
+    this.data.tabs[tabId] = tab;
+    this.scheduleFlush();
+  }
+
+  addManifest(tabId: number, url: string): void {
+    const tab = this.data.tabs[tabId] ?? { items: [], manifests: [] };
+    if (!tab.manifests.includes(url)) {
+      tab.manifests.push(url);
+      if (tab.manifests.length > 20) tab.manifests.shift();
+    }
+    this.data.tabs[tabId] = tab;
+    this.scheduleFlush();
+  }
+
+  forTab(tabId: number): TabMedia {
+    return this.data.tabs[tabId] ?? { items: [], manifests: [] };
+  }
+
+  findItem(tabId: number, itemId: string): MediaItem | undefined {
+    return this.forTab(tabId).items.find((i) => i.id === itemId);
+  }
+
+  findItemAnywhere(itemId: string): MediaItem | undefined {
+    for (const tab of Object.values(this.data.tabs)) {
+      const hit = tab.items.find((i) => i.id === itemId);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+
+  clearTab(tabId: number): void {
+    delete this.data.tabs[tabId];
+    this.scheduleFlush();
+  }
+}
+
+/** Classifies a response. Returns null when it is not downloadable media. */
+export function classify(
+  url: string,
+  mime: string,
+  size: number | null,
+): { kind: MediaKind; filename: string; manifest: boolean } | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+
+  const ext = extensionOf(parsed.pathname);
+  const filename = filenameOf(parsed);
+  const type = mime.split(';')[0]!.trim().toLowerCase();
+
+  if (MANIFEST_EXTENSIONS.has(ext) || type.includes('mpegurl') || type.includes('dash+xml')) {
+    return { kind: 'video', filename, manifest: true };
+  }
+  if (looksLikeStreamSegment(parsed, size)) return null;
+
+  if (type.startsWith('video/')) return { kind: 'video', filename, manifest: false };
+  if (type.startsWith('audio/')) return { kind: 'audio', filename, manifest: false };
+
+  // MIME was unhelpful: fall back to the extension. Requiring a known media
+  // extension here is what keeps the list free of every image and script on
+  // the page.
+  const byExt = MEDIA_EXTENSIONS[ext];
+  if (byExt && (type === '' || type === 'application/octet-stream' || type === 'binary/octet-stream')) {
+    return { kind: byExt, filename, manifest: false };
+  }
+  return null;
+}
+
+export function extensionOf(pathname: string): string {
+  const base = pathname.split('/').pop() ?? '';
+  const dot = base.lastIndexOf('.');
+  return dot > 0 ? base.slice(dot + 1).toLowerCase() : '';
+}
+
+export function filenameOf(url: URL): string {
+  const base = url.pathname.split('/').filter(Boolean).pop() ?? '';
+  if (!base) return 'download';
+  try {
+    return decodeURIComponent(base);
+  } catch {
+    return base;
+  }
+}
+
+/** A stable id for a URL on a tab, so repeated detection does not renumber the
+ * list under the user's cursor. */
+export function itemId(tabId: number, url: string): string {
+  let hash = 2166136261;
+  const key = `${tabId}\u0000${url}`;
+  for (let i = 0; i < key.length; i++) {
+    hash ^= key.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `i${(hash >>> 0).toString(36)}`;
+}
+
+/** Builds an item from what the content script found in the page's DOM. */
+export function itemFromDom(
+  tabId: number,
+  pageUrl: string,
+  report: DomMediaReport,
+): MediaItem | null {
+  const info = classify(report.url, '', null);
+  let parsed: URL;
+  try {
+    parsed = new URL(report.url);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+
+  const filename = info?.filename ?? filenameOf(parsed);
+  return {
+    id: itemId(tabId, report.url),
+    url: report.url,
+    kind: report.kind !== 'unknown' ? report.kind : info?.kind ?? 'unknown',
+    mime: '',
+    size: null,
+    title: report.title || filename,
+    filename,
+    source: 'dom',
+    pageUrl,
+    tabId,
+    detectedAt: Date.now(),
+  };
+}

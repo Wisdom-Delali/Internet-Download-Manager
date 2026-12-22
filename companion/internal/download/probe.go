@@ -28,20 +28,101 @@ type Probe struct {
 	ContentType string `json:"contentType"`
 	Reason      string `json:"reason"` // why segmentation was declined
 	Status      int    `json:"status"`
+	// Tried records which header variant the server actually accepted, so the
+	// user can see that credentials or a Referer had to be dropped.
+	Tried string `json:"tried,omitempty"`
+	// EffectiveHeaders are the headers that worked and that the transfer must
+	// reuse. Not sent to the extension: it already knows what it forwarded.
+	EffectiveHeaders Headers `json:"-"`
 }
 
 var contentRangeRe = regexp.MustCompile(`^bytes (\d+)-(\d+)/(\d+|\*)$`)
 
-// ProbeURL asks for a single byte and reads the answer rather than trusting
-// Accept-Ranges, which is advisory and frequently wrong behind a CDN. A HEAD
-// request is avoided because many media hosts refuse it outright.
+// headerVariant is one attempt at a header set, tried in order until the
+// server accepts one.
+type headerVariant struct {
+	label string
+	build func(Headers) Headers
+}
+
+// variants are ordered from "exactly what the tab sent" to "nothing
+// identifying". Forwarding the tab's headers is what makes gated media work,
+// but some of those same headers make other servers refuse: hotlink protection
+// rejects a Referer it does not recognise, and a stale Authorization can turn
+// an otherwise public file into a 403. Rather than making the user guess, the
+// probe backs off one group at a time.
+var variants = []headerVariant{
+	{"as sent", func(h Headers) Headers { return h }},
+	{"without Referer and Origin", func(h Headers) Headers {
+		return dropHeaders(h, "referer", "origin")
+	}},
+	{"without credentials", func(h Headers) Headers {
+		return dropHeaders(h, "referer", "origin", "cookie", "authorization",
+			"x-csrf-token", "x-xsrf-token")
+	}},
+}
+
+func dropHeaders(h Headers, names ...string) Headers {
+	drop := make(map[string]bool, len(names))
+	for _, n := range names {
+		drop[n] = true
+	}
+	out := make(Headers, len(h))
+	for k, v := range h {
+		if !drop[strings.ToLower(strings.TrimSpace(k))] {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// ProbeURL determines how a resource can be fetched.
 //
-// The three outcomes that matter:
-//   - 206 with a parseable Content-Range total: ranges genuinely work.
-//   - 200: the server ignored Range and is streaming the whole body. Not
-//     segmentable; we abandon the response without draining it.
-//   - anything else: treated as not segmentable, with the status reported.
+// Support for ranges is proven, not assumed: Accept-Ranges is advisory and
+// frequently wrong behind a CDN, so a single byte is requested and the answer
+// is read. A HEAD request is avoided because many media hosts refuse it.
+//
+// When the server rejects the request outright, the probe retries with
+// progressively fewer identifying headers before giving up, and reports which
+// combination worked.
 func (c *Client) ProbeURL(ctx context.Context, rawURL string, hdr Headers) (*Probe, error) {
+	var first *Probe
+	var firstErr error
+
+	for i, v := range variants {
+		attempt := v.build(hdr)
+		// Skip a variant that is identical to one already tried.
+		if i > 0 && len(attempt) == len(hdr) {
+			continue
+		}
+		p, err := c.probeOnce(ctx, rawURL, attempt)
+		if err != nil {
+			if first == nil && firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if first == nil {
+			first = p
+		}
+		// 401 and 403 are the cases dropping headers can plausibly fix.
+		if p.Status != http.StatusForbidden && p.Status != http.StatusUnauthorized {
+			p.EffectiveHeaders = attempt
+			if i > 0 {
+				p.Tried = v.label
+			}
+			return p, nil
+		}
+	}
+
+	if first != nil {
+		first.EffectiveHeaders = hdr
+		return first, nil
+	}
+	return nil, firstErr
+}
+
+func (c *Client) probeOnce(ctx context.Context, rawURL string, hdr Headers) (*Probe, error) {
 	req, err := c.newRequest(ctx, rawURL, hdr)
 	if err != nil {
 		return nil, err

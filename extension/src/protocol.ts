@@ -1,0 +1,177 @@
+// Shared vocabulary between the popup, the service worker and the Go companion.
+// The companion's JSON field names are mirrored here exactly; changing one
+// without the other silently breaks a message rather than failing to compile.
+
+/** The registered native messaging host name. Must match the host manifest. */
+export const HOST_NAME = 'com.wudis.idm.companion';
+
+export type MediaKind = 'video' | 'audio' | 'unknown';
+
+/** How a candidate came to our attention. */
+export type DetectionSource = 'network' | 'dom';
+
+/** A downloadable item detected on a tab. */
+export interface MediaItem {
+  id: string;
+  url: string;
+  kind: MediaKind;
+  mime: string;
+  /** Bytes, or null when the server did not say. */
+  size: number | null;
+  /** Best available label: a page-supplied title, else the filename. */
+  title: string;
+  filename: string;
+  source: DetectionSource;
+  /** Page the item was found on, for history and Referer. */
+  pageUrl: string;
+  tabId: number;
+  detectedAt: number;
+}
+
+/** Request headers captured from the tab's own request for this URL. */
+export type ForwardedHeaders = Record<string, string>;
+
+export interface ProbeResult {
+  url: string;
+  finalUrl: string;
+  size: number;
+  segmentable: boolean;
+  resumable: boolean;
+  validator: string;
+  filename: string;
+  contentType: string;
+  reason: string;
+  status: number;
+}
+
+export type DownloadState =
+  | 'queued'
+  | 'running'
+  | 'paused'
+  | 'completed'
+  | 'error'
+  | 'canceled';
+
+/** The companion's view of one download. */
+export interface DownloadSnapshot {
+  id: string;
+  url: string;
+  filename: string;
+  dest: string;
+  state: DownloadState;
+  error?: string;
+  received: number;
+  total: number;
+  speed: number;
+  connections: number;
+  segmented: boolean;
+  /** -1 when the total is unknown. */
+  percent: number;
+  etaSeconds: number;
+  /** Why the transfer was not segmented, when it was not. */
+  note?: string;
+}
+
+export interface HistoryEntry {
+  id: string;
+  url: string;
+  filename: string;
+  dest: string;
+  size: number;
+  state: DownloadState;
+  error?: string;
+  segmented: boolean;
+  pageUrl?: string;
+  finishedAt: string;
+}
+
+export interface Prefs {
+  saveDir: string;
+  connections: number;
+  maxHistory: number;
+  askEachTime: boolean;
+  forwardCreds: boolean;
+  notifyOnDone: boolean;
+  schemaVersion: number;
+}
+
+/** Message names the companion understands. */
+export type HostRequestType =
+  | 'ping'
+  | 'probe'
+  | 'start'
+  | 'pause'
+  | 'resume'
+  | 'cancel'
+  | 'retry'
+  | 'remove'
+  | 'list'
+  | 'history'
+  | 'clearHistory'
+  | 'getPrefs'
+  | 'setPrefs'
+  | 'reveal';
+
+export interface HostRequest {
+  id: string;
+  type: HostRequestType;
+  payload?: unknown;
+}
+
+export interface HostResponse<T = unknown> {
+  id: string;
+  ok: boolean;
+  result?: T;
+  error?: string;
+}
+
+export interface HostEvent {
+  type: 'event';
+  event: 'progress' | 'done';
+  download: DownloadSnapshot;
+}
+
+export function isHostEvent(msg: unknown): msg is HostEvent {
+  return (
+    typeof msg === 'object' &&
+    msg !== null &&
+    (msg as { type?: unknown }).type === 'event'
+  );
+}
+
+/** Messages the popup and content script send to the service worker. */
+export type UiMessage =
+  | { kind: 'getState'; tabId?: number }
+  | { kind: 'start'; itemId: string }
+  | { kind: 'pause'; downloadId: string }
+  | { kind: 'resume'; downloadId: string }
+  | { kind: 'cancel'; downloadId: string }
+  | { kind: 'retry'; downloadId: string }
+  | { kind: 'remove'; downloadId: string }
+  | { kind: 'reveal'; path: string }
+  | { kind: 'getPrefs' }
+  | { kind: 'setPrefs'; prefs: Partial<Prefs> }
+  | { kind: 'getHistory' }
+  | { kind: 'clearHistory' }
+  | { kind: 'rescan'; tabId: number }
+  | { kind: 'domMedia'; items: DomMediaReport[] };
+
+/** What the content script reports from the page's own DOM. */
+export interface DomMediaReport {
+  url: string;
+  kind: MediaKind;
+  title: string;
+  /** Duration in seconds when the element exposes it. */
+  duration: number | null;
+}
+
+/** The popup's whole view, assembled by the service worker. */
+export interface UiState {
+  /** Null when the companion is unreachable. */
+  companion: { version: string; defaultSaveDir: string; maxConnections: number } | null;
+  companionError: string | null;
+  items: MediaItem[];
+  downloads: DownloadSnapshot[];
+  prefs: Prefs | null;
+  tabUrl: string;
+}
