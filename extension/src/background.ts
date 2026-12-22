@@ -6,6 +6,7 @@ import {
   itemFromDom,
   itemId,
   reasonText,
+  type DetectStats,
   type Observation,
 } from './detect.js';
 import type {
@@ -163,6 +164,31 @@ function originOf(url: string | undefined): string | undefined {
   }
 }
 
+/**
+ * Listener registration is wrapped because a missing permission throws here,
+ * and an unregistered listener is indistinguishable from a page with no media.
+ * The failure is recorded so the Scan view can report it.
+ */
+function registerListeners(): void {
+  if (typeof chrome.webRequest === 'undefined') {
+    void registry.hydrate().then(() =>
+      registry.recordListenerError(
+        'chrome.webRequest is unavailable. The webRequest permission is missing or was denied.',
+      ),
+    );
+    return;
+  }
+  try {
+    installListeners();
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    void registry.hydrate().then(() =>
+      registry.recordListenerError(`Could not watch network requests: ${message}`),
+    );
+  }
+}
+
+function installListeners(): void {
 chrome.webRequest.onBeforeSendHeaders.addListener(
   (details) => {
     if (!details.requestHeaders) return;
@@ -183,6 +209,9 @@ chrome.webRequest.onHeadersReceived.addListener(
   { urls: ['http://*/*', 'https://*/*'], types: MEDIA_TYPES },
   ['responseHeaders'],
 );
+}
+
+registerListeners();
 
 async function handleResponse(
   details: chrome.webRequest.WebResponseHeadersDetails,
@@ -197,16 +226,25 @@ async function handleResponse(
   const sized = size !== null && Number.isFinite(size) && size > 0 ? size : null;
 
   const verdict = classify(details.url, mime, sized);
-
-  // Nothing media-shaped at all is not worth remembering: it would bury the
-  // diagnostics list under every script and stylesheet on the page.
-  if (!isHit(verdict) && verdict.rejected === 'not-media') return;
-
   const fromWorker = details.tabId < 0;
-  const tabId = await resolveTabId(details);
-  if (tabId < 0) return;
 
   await registry.hydrate();
+
+  // Counted before anything is filtered, so that "the listeners never fired"
+  // and "everything was filtered out" can be told apart.
+  registry.countResponse(String(details.type), fromWorker);
+
+  const boring = !isHit(verdict) && verdict.rejected === 'not-media';
+  if (boring) {
+    registry.countNotMedia();
+    // Normally skipped: logging every script and stylesheet would bury the
+    // list. Verbose mode keeps them, which is the only way to see a media URL
+    // that is being misclassified as something else.
+    if (!registry.verbose) return;
+  }
+
+  const tabId = await resolveTabId(details);
+  if (tabId < 0) return;
 
   const record = (listed: boolean, reason: string): void => {
     registry.observe(tabId, {
@@ -381,6 +419,10 @@ async function handleUiMessage(
     case 'rescan':
       return rescan(msg.tabId);
 
+    case 'setVerbose':
+      registry.setVerbose(msg.on);
+      return null;
+
     default:
       throw new Error(`unknown message: ${JSON.stringify(msg)}`);
   }
@@ -494,7 +536,16 @@ function titleToFilename(title: string): string {
 /** Assembles everything the popup renders in one round trip. */
 async function buildState(
   explicitTabId?: number,
-): Promise<UiState & { manifests: string[]; observations: Observation[] }> {
+): Promise<
+  UiState & {
+    manifests: string[];
+    observations: Observation[];
+    stats: DetectStats;
+    verbose: boolean;
+    hostAccess: { origin: string; granted: boolean } | null;
+    otherTabObservations: Array<Observation & { tabId: number }>;
+  }
+> {
   let tabId = explicitTabId;
   let tabUrl = '';
   if (tabId === undefined) {
@@ -506,6 +557,22 @@ async function buildState(
       tabUrl = (await chrome.tabs.get(tabId)).url ?? '';
     } catch {
       tabUrl = '';
+    }
+  }
+
+  // Chrome lets the user restrict an extension to "on click" per site, which
+  // withholds the host permission even though the manifest asks for it. The
+  // listeners then see nothing at all on that site, which is indistinguishable
+  // from a page with no media unless it is checked explicitly.
+  let hostAccess: { origin: string; granted: boolean } | null = null;
+  const origin = originOf(tabUrl);
+  if (origin) {
+    try {
+      const granted = await chrome.permissions.contains({ origins: [`${origin}/*`] });
+      hostAccess = { origin, granted };
+    } catch {
+      // A scheme permissions cannot describe, such as chrome://.
+      hostAccess = null;
     }
   }
 
@@ -542,6 +609,16 @@ async function buildState(
     tabUrl,
     manifests: tab.manifests,
     observations: [...(tab.observations ?? [])].reverse(),
+    stats: registry.stats(),
+    verbose: registry.verbose,
+    hostAccess,
+    // Shown when the active tab has nothing: a request attributed to another
+    // tab is a real possibility for worker traffic, and silently showing an
+    // empty list would hide it.
+    otherTabObservations: registry
+      .allObservations()
+      .filter((o) => o.tabId !== tabId)
+      .slice(0, 50),
   };
 }
 
@@ -550,6 +627,10 @@ chrome.runtime.onStartup.addListener(() => {
   void registry.hydrate();
   port.connect();
 });
+
+// Hydrate immediately on worker start, so counters and observations are live
+// before the first request arrives rather than after it.
+void registry.hydrate();
 
 chrome.runtime.onInstalled.addListener(() => {
   void registry.hydrate();

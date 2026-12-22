@@ -45,10 +45,17 @@
       </section>
 
       <section id="view-debug" class="view">
-        <p class="hint">
-          Every media-shaped response seen on this tab, and what was decided
-          about it. If the list above is empty, the answer is here.
-        </p>
+        <div id="debug-health" class="health"></div>
+        <label class="check check--inline">
+          <input type="checkbox" id="debug-verbose" />
+          <span>
+            Log every request
+            <small>
+              Includes requests that are not media at all. Turn this on, reload
+              the page, play the video, then look again.
+            </small>
+          </span>
+        </label>
         <ul id="debug-list" class="list list--compact"></ul>
         <p id="debug-empty" class="empty" hidden></p>
       </section>

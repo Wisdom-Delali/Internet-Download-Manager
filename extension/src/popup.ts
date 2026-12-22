@@ -1,4 +1,5 @@
 import type {
+  DetectStats,
   DownloadSnapshot,
   Observation,
   Rendition,
@@ -10,7 +11,14 @@ import type {
   UiState,
 } from './protocol.js';
 
-type FullState = UiState & { manifests: string[]; observations: Observation[] };
+type FullState = UiState & {
+  manifests: string[];
+  observations: Observation[];
+  stats: DetectStats;
+  verbose: boolean;
+  hostAccess: { origin: string; granted: boolean } | null;
+  otherTabObservations: Array<Observation & { tabId: number }>;
+};
 
 /** Sends a message to the service worker and unwraps its reply. */
 async function send<T>(msg: UiMessage): Promise<T> {
@@ -468,6 +476,14 @@ async function act(msg: UiMessage, after: () => void): Promise<void> {
 function renderPrefs(): void {
   const prefs = state?.prefs;
   const saveDir = need<HTMLInputElement>('pref-savedir');
+  const verbose = need<HTMLInputElement>('debug-verbose');
+  verbose.addEventListener('change', () => {
+    void (async () => {
+      await send({ kind: 'setVerbose', on: verbose.checked });
+      await refresh();
+    })();
+  });
+
   const conns = need<HTMLInputElement>('pref-conns');
   const connsOut = need<HTMLOutputElement>('pref-conns-out');
   const forward = need<HTMLInputElement>('pref-forward');
@@ -544,49 +560,149 @@ async function renderHistory(): Promise<void> {
 function renderDebug(): void {
   const list = need<HTMLUListElement>('debug-list');
   const emptyNote = need<HTMLParagraphElement>('debug-empty');
+  const health = need<HTMLDivElement>('debug-health');
   list.replaceChildren();
+  health.replaceChildren();
+  health.className = 'health';
 
+  const stats = state?.stats;
   const observations = state?.observations ?? [];
+  const elsewhere = state?.otherTabObservations ?? [];
+
+  need<HTMLInputElement>('debug-verbose').checked = state?.verbose ?? false;
+
+  // The health panel answers the only question that matters first: are the
+  // listeners seeing anything at all?
+  const access = state?.hostAccess;
+  if (access && !access.granted) {
+    health.classList.add('is-bad');
+    health.appendChild(
+      el('div', 'health__verdict', `No access to ${access.origin}`),
+    );
+    health.appendChild(
+      el(
+        'p',
+        'health__detail',
+        'Chrome is withholding this extension\u2019s access to this site, so it ' +
+          'cannot see any of the page\u2019s network requests. Right-click the ' +
+          'extension icon, open "This can read and change site data", and choose ' +
+          '"On all sites". Then reload the page.',
+      ),
+    );
+    return;
+  }
+
+  if (!stats) {
+    health.appendChild(el('div', 'health__verdict', 'No data from the extension worker.'));
+  } else if (stats.listenerError) {
+    health.classList.add('is-bad');
+    health.appendChild(el('div', 'health__verdict', 'Network watching is not working'));
+    health.appendChild(el('p', 'health__detail', stats.listenerError));
+  } else if (stats.responses === 0) {
+    health.classList.add('is-bad');
+    health.appendChild(
+      el('div', 'health__verdict', 'The extension is seeing no network traffic at all'),
+    );
+    health.appendChild(
+      el(
+        'p',
+        'health__detail',
+        'Not one response has reached the detector since the worker started. ' +
+          'This is not a filtering problem: the requests are not arriving. ' +
+          'Reload the page with the popup closed, play the video, then reopen this. ' +
+          'If it stays at zero, the extension lacks access to the site.',
+      ),
+    );
+  } else {
+    const offered = observations.filter((o) => o.listed).length;
+    if (offered === 0) {
+      health.classList.add('is-warn');
+      health.appendChild(
+        el('div', 'health__verdict', `${stats.responses} responses seen, none offered`),
+      );
+      health.appendChild(
+        el(
+          'p',
+          'health__detail',
+          stats.notMedia === stats.responses
+            ? 'Every response was classified as not media. Turn on "Log every request" below, reload the page and play the video: the media URL is in that list, classified as something else.'
+            : 'Responses were seen and filtered. The list below says why each was skipped.',
+        ),
+      );
+    } else {
+      health.appendChild(
+        el('div', 'health__verdict', `${stats.responses} responses seen, ${offered} offered`),
+      );
+    }
+  }
+
+  if (stats) {
+    const types = Object.entries(stats.byType)
+      .map(([name, count]) => [name, Number(count)] as const)
+      .sort((a, b) => b[1] - a[1])
+      .map(([name, count]) => `${name}=${count}`)
+      .join('  ');
+    const parts = [types || 'no responses'];
+    if (stats.fromWorkers > 0) parts.push(`from workers: ${stats.fromWorkers}`);
+    if (stats.notMedia > 0) parts.push(`not media: ${stats.notMedia}`);
+    if (stats.lastEventAt > 0) {
+      parts.push(`last ${Math.round((Date.now() - stats.lastEventAt) / 1000)}s ago`);
+    }
+    health.appendChild(el('div', 'health__counts', parts.join('  \u00b7  ')));
+  }
+
+  // A request attributed to a different tab would otherwise look like no
+  // request at all, so it is surfaced rather than hidden.
+  if (observations.length === 0 && elsewhere.length > 0) {
+    emptyNote.hidden = true;
+    list.appendChild(
+      el(
+        'p',
+        'hint',
+        `Nothing recorded for this tab, but ${elsewhere.length} responses were ` +
+          'recorded against another tab. They are shown below.',
+      ),
+    );
+    for (const o of elsewhere.slice(0, 100)) list.appendChild(observationRow(o));
+    return;
+  }
+
   if (observations.length === 0) {
     emptyNote.hidden = false;
     emptyNote.textContent =
-      'Nothing media-shaped has been requested by this tab yet. Start playback, then look again. If the page plays video and this stays empty, the player is fetching through a channel the extension cannot observe.';
+      stats && stats.responses > 0
+        ? 'Responses were seen but none were media-shaped. Turn on "Log every request" above.'
+        : 'Nothing recorded yet.';
     return;
   }
   emptyNote.hidden = true;
 
-  const listed = observations.filter((o) => o.listed).length;
-  const summary = el(
-    'p',
-    'hint',
-    `${observations.length} responses seen, ${listed} offered.`,
+  for (const o of observations.slice(0, 200)) list.appendChild(observationRow(o));
+}
+
+function observationRow(o: Observation & { tabId?: number }): HTMLLIElement {
+  const li = el('li', `obs${o.listed ? ' is-listed' : ''}`);
+  li.appendChild(el('span', 'obs__dot'));
+
+  const body = el('div');
+  const url = el('div', 'obs__url', shortUrl(o.url));
+  url.title = o.url;
+  body.appendChild(url);
+
+  const meta = el('div', 'obs__meta');
+  meta.appendChild(
+    document.createTextNode(
+      [o.listed ? 'offered' : `skipped: ${o.reason}`, o.mime || 'no type', bytes(o.size)]
+        .filter(Boolean)
+        .join(' \u00b7 '),
+    ),
   );
-  list.appendChild(summary);
+  if (o.fromWorker) meta.appendChild(el('span', 'obs__tag', 'worker'));
+  meta.appendChild(el('span', 'obs__tag', o.type));
+  body.appendChild(meta);
 
-  for (const o of observations.slice(0, 200)) {
-    const li = el('li', `obs${o.listed ? ' is-listed' : ''}`);
-    li.appendChild(el('span', 'obs__dot'));
-
-    const body = el('div');
-    const url = el('div', 'obs__url', shortUrl(o.url));
-    url.title = o.url;
-    body.appendChild(url);
-
-    const meta = el('div', 'obs__meta');
-    meta.appendChild(
-      document.createTextNode(
-        [o.listed ? 'offered' : `skipped: ${o.reason}`, o.mime || 'no type', bytes(o.size)]
-          .filter(Boolean)
-          .join(' \u00b7 '),
-      ),
-    );
-    if (o.fromWorker) meta.appendChild(el('span', 'obs__tag', 'worker'));
-    meta.appendChild(el('span', 'obs__tag', o.type));
-    body.appendChild(meta);
-
-    li.appendChild(body);
-    list.appendChild(li);
-  }
+  li.appendChild(body);
+  return li;
 }
 
 /** Trims a URL to something readable in a 400px popup without losing the part
@@ -680,6 +796,14 @@ function wireUp(): void {
         rescan.classList.remove('is-busy');
         rescan.disabled = false;
       }
+    })();
+  });
+
+  const verbose = need<HTMLInputElement>('debug-verbose');
+  verbose.addEventListener('change', () => {
+    void (async () => {
+      await send({ kind: 'setVerbose', on: verbose.checked });
+      await refresh();
     })();
   });
 

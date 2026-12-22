@@ -201,6 +201,7 @@ export type UiMessage =
   | { kind: 'getHistory' }
   | { kind: 'clearHistory' }
   | { kind: 'rescan'; tabId: number }
+  | { kind: 'setVerbose'; on: boolean }
   | { kind: 'domMedia'; items: DomMediaReport[] };
 
 /** What the content script reports from the page's own DOM. */
@@ -224,6 +225,21 @@ export interface Observation {
   listed: boolean;
   reason: string;
   at: number;
+}
+
+/**
+ * Counters taken before any filtering runs. They exist to separate two
+ * failures that look identical from the popup: the listeners never fired, and
+ * the listeners fired but everything was classified away.
+ */
+export interface DetectStats {
+  responses: number;
+  byType: Record<string, number>;
+  fromWorkers: number;
+  notMedia: number;
+  lastEventAt: number;
+  workerStartedAt: number;
+  listenerError: string;
 }
 
 /** The popup's whole view, assembled by the service worker. */

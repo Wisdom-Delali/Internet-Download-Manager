@@ -1,4 +1,5 @@
 import type {
+  DetectStats,
   DomMediaReport,
   Observation,
   ForwardedHeaders,
@@ -66,7 +67,7 @@ export interface TabMedia {
   observations?: Observation[];
 }
 
-export type { Observation };
+export type { DetectStats, Observation };
 
 /** Cap on remembered observations per tab. */
 const MAX_OBSERVATIONS = 300;
@@ -75,9 +76,28 @@ interface Registry {
   tabs: Record<number, TabMedia>;
   headers: Record<string, ForwardedHeaders>;
   headerOrder: string[];
+  stats: DetectStats;
+  /** When on, every response is recorded regardless of classification. */
+  verbose: boolean;
 }
 
-const empty = (): Registry => ({ tabs: {}, headers: {}, headerOrder: [] });
+const emptyStats = (): DetectStats => ({
+  responses: 0,
+  byType: {},
+  fromWorkers: 0,
+  notMedia: 0,
+  lastEventAt: 0,
+  workerStartedAt: Date.now(),
+  listenerError: '',
+});
+
+const empty = (): Registry => ({
+  tabs: {},
+  headers: {},
+  headerOrder: [],
+  stats: emptyStats(),
+  verbose: false,
+});
 
 const emptyTab = (): TabMedia => ({ items: [], manifests: [], observations: [] });
 
@@ -100,7 +120,15 @@ export class MediaRegistry {
       const stored = await chrome.storage.session.get('registry');
       const r = stored['registry'] as Registry | undefined;
       if (r && typeof r === 'object' && r.tabs) {
-        this.data = { tabs: r.tabs, headers: r.headers ?? {}, headerOrder: r.headerOrder ?? [] };
+        this.data = {
+          tabs: r.tabs,
+          headers: r.headers ?? {},
+          headerOrder: r.headerOrder ?? [],
+          // Counters are per worker lifetime: carrying them across a restart
+          // would misrepresent "nothing has happened since the worker woke".
+          stats: emptyStats(),
+          verbose: r.verbose ?? false,
+        };
       }
     } catch {
       // A failed hydrate costs the user a rescan, nothing more.
@@ -116,7 +144,7 @@ export class MediaRegistry {
     this.flushTimer = setTimeout(() => {
       this.flushTimer = null;
       void chrome.storage.session.set({ registry: this.data }).catch(() => {});
-    }, 250) as unknown as number;
+    }, 60) as unknown as number;
   }
 
   /** Records the headers Chrome used for a request, so the companion can reuse
@@ -177,6 +205,50 @@ export class MediaRegistry {
     }
     this.data.tabs[tabId] = tab;
     this.scheduleFlush();
+  }
+
+  /** Counts a response before any classification runs. */
+  countResponse(type: string, fromWorker: boolean): void {
+    const st = this.data.stats;
+    st.responses++;
+    st.byType[type] = (st.byType[type] ?? 0) + 1;
+    if (fromWorker) st.fromWorkers++;
+    st.lastEventAt = Date.now();
+    this.scheduleFlush();
+  }
+
+  countNotMedia(): void {
+    this.data.stats.notMedia++;
+  }
+
+  recordListenerError(message: string): void {
+    this.data.stats.listenerError = message;
+    this.scheduleFlush();
+  }
+
+  stats(): DetectStats {
+    return this.data.stats;
+  }
+
+  get verbose(): boolean {
+    return this.data.verbose;
+  }
+
+  setVerbose(on: boolean): void {
+    this.data.verbose = on;
+    this.scheduleFlush();
+  }
+
+  /** Observations across every tab, newest first, for when a request was
+   * attributed to a tab other than the one being looked at. */
+  allObservations(): Array<Observation & { tabId: number }> {
+    const out: Array<Observation & { tabId: number }> = [];
+    for (const [id, tab] of Object.entries(this.data.tabs)) {
+      for (const o of tab.observations ?? []) {
+        out.push({ ...o, tabId: Number(id) });
+      }
+    }
+    return out.sort((a, b) => b.at - a.at);
   }
 
   /** Records what the detector saw and decided, for the diagnostics view. */
