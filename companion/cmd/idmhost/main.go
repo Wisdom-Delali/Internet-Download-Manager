@@ -23,9 +23,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/wudis/idm/companion/internal/download"
-	"github.com/wudis/idm/companion/internal/nm"
-	"github.com/wudis/idm/companion/internal/store"
+	"github.com/Wisdom-Delali/Internet-Download-Manager/companion/internal/download"
+	"github.com/Wisdom-Delali/Internet-Download-Manager/companion/internal/nm"
+	"github.com/Wisdom-Delali/Internet-Download-Manager/companion/internal/store"
 )
 
 const version = "0.1.0"
