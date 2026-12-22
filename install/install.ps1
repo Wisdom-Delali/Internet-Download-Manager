@@ -54,24 +54,33 @@ function Write-Warn { param([string]$Message) Write-Host "    $Message" -Foregro
 if (-not $SkipBuild) {
     Write-Step "Building the companion"
 
-    $go = Get-Command go -ErrorAction SilentlyContinue
-    if (-not $go) {
-        # The Go MSI installs here but does not always refresh PATH in an
-        # already-open shell.
-        $fallback = Join-Path $env:ProgramFiles 'Go\bin\go.exe'
-        if (Test-Path $fallback) {
-            $go = Get-Item $fallback
-        }
-        else {
-            throw "Go is not installed. Install it from https://go.dev/dl/ or run: winget install GoLang.Go"
+    # Resolved to a plain path so both branches below behave the same: a
+    # CommandInfo exposes .Source, a FileInfo does not, and calling the wrong
+    # one silently yields $null.
+    $goExe = $null
+    $goCmd = Get-Command go -ErrorAction SilentlyContinue
+    if ($goCmd) {
+        $goExe = $goCmd.Source
+    }
+    else {
+        # The Go MSI installs here but does not refresh PATH in a shell that
+        # was already open, which is the common case right after installing.
+        foreach ($candidate in @(
+                (Join-Path $env:ProgramFiles 'Go\bin\go.exe'),
+                (Join-Path $env:LOCALAPPDATA 'Programs\Go\bin\go.exe'))) {
+            if (Test-Path $candidate) { $goExe = $candidate; break }
         }
     }
+    if (-not $goExe) {
+        throw "Go is not installed, or not on PATH. Install it from https://go.dev/dl/ (or run: winget install GoLang.Go) and open a new terminal."
+    }
+    Write-Ok "Using $goExe"
 
     if (-not (Test-Path $BinDir)) { New-Item -ItemType Directory -Path $BinDir -Force | Out-Null }
 
     Push-Location $CompanionDir
     try {
-        & $go.Source build -ldflags="-s -w" -o $ExePath ./cmd/idmhost
+        & $goExe build -ldflags="-s -w" -o $ExePath ./cmd/idmhost
         if ($LASTEXITCODE -ne 0) { throw "go build failed with exit code $LASTEXITCODE" }
     }
     finally {
