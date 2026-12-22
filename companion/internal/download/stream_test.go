@@ -283,3 +283,60 @@ seg0.ts
 		t.Errorf("error should explain the refusal, got %q", err)
 	}
 }
+
+// TestEncryptedSegmentsAreNamedNotPassedToFFmpeg covers the case where
+// segments download successfully but are unreadable. Without the structural
+// check, ffmpeg reports "Output file does not contain any stream", which names
+// the symptom and not the cause.
+func TestEncryptedSegmentsAreNamedNotPassedToFFmpeg(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "video.raw")
+
+	// Random bytes stand in for AES-128 encrypted transport-stream segments:
+	// the right size, none of the structure.
+	noise := make([]byte, 188*64)
+	for i := range noise {
+		noise[i] = byte((i*7919 + 13) % 251)
+	}
+	if err := os.WriteFile(path, noise, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	err := looksLikeMedia(path, "ts")
+	if err == nil {
+		t.Fatal("unreadable segments should be reported before remuxing")
+	}
+	if !strings.Contains(err.Error(), "encrypted") {
+		t.Errorf("the message should name the likely cause, got: %v", err)
+	}
+}
+
+// A genuine transport stream must pass the same check untouched.
+func TestRealTransportStreamPassesTheCheck(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "video.raw")
+
+	packets := make([]byte, 188*64)
+	for i := 0; i < len(packets); i += 188 {
+		packets[i] = 0x47
+	}
+	if err := os.WriteFile(path, packets, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := looksLikeMedia(path, "ts"); err != nil {
+		t.Errorf("a valid transport stream must pass: %v", err)
+	}
+}
+
+func TestFragmentedMP4PassesTheCheck(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "video.raw")
+	body := append([]byte{0, 0, 0, 0x18}, []byte("ftypiso5")...)
+	body = append(body, make([]byte, 400)...)
+	if err := os.WriteFile(path, body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := looksLikeMedia(path, "mp4"); err != nil {
+		t.Errorf("a fragmented MP4 must pass: %v", err)
+	}
+}

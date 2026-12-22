@@ -3,6 +3,7 @@ package download
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -584,6 +585,12 @@ func (j *Job) assemble(ctx context.Context, plan *streamPlan) (string, error) {
 		return "", err
 	}
 
+	// Checked before handing anything to ffmpeg: encrypted segments are random
+	// bytes, and the failure is far clearer here than three layers down.
+	if err := looksLikeMedia(videoRaw, plan.Video.Container); err != nil {
+		return "", err
+	}
+
 	audioRaw := ""
 	if plan.Audio != nil {
 		audioRaw = filepath.Join(plan.workDir(), "audio.raw")
@@ -654,3 +661,60 @@ func concatTrack(dir, kind string, track *streamTrackPlan, dest string) error {
 	}
 	return out.Sync()
 }
+
+// looksLikeMedia makes a cheap structural check on assembled segments before
+// remuxing them.
+//
+// An MPEG transport stream is a run of 188-byte packets each starting with the
+// sync byte 0x47, and a fragmented MP4 begins with a box header. Encrypted
+// segments satisfy neither, because without the key they are random bytes. The
+// check exists so that case is named plainly rather than surfacing as an
+// obscure ffmpeg message after a long download.
+func looksLikeMedia(path, container string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("cannot read the assembled segments: %w", err)
+	}
+	defer f.Close()
+
+	head := make([]byte, 16*188)
+	n, err := io.ReadFull(f, head)
+	if err != nil && n == 0 {
+		return fmt.Errorf("the downloaded segments are empty")
+	}
+	head = head[:n]
+
+	if container == "mp4" {
+		// Every MP4 box is a 4-byte length followed by a 4-character type, and
+		// a fragmented stream starts with ftyp, styp, moof or sidx.
+		if n >= 8 {
+			switch string(head[4:8]) {
+			case "ftyp", "styp", "moof", "sidx", "moov", "free", "skip":
+				return nil
+			}
+		}
+		return errNotMedia
+	}
+
+	// Transport stream: require the sync byte at the start of several packets.
+	if n < 188*2 {
+		return nil // Too short to judge; let ffmpeg decide.
+	}
+	good := 0
+	checks := 0
+	for off := 0; off+1 <= len(head); off += 188 {
+		checks++
+		if head[off] == 0x47 {
+			good++
+		}
+	}
+	if checks > 0 && good*2 < checks {
+		return errNotMedia
+	}
+	return nil
+}
+
+var errNotMedia = errors.New(
+	"the downloaded segments are not readable audio or video. That usually " +
+		"means the stream is encrypted, so its segments cannot be assembled " +
+		"without the key, which this tool does not retrieve")

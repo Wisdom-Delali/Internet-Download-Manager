@@ -34,13 +34,21 @@ func ParseHLS(body, base string, fetchMedia func(url string) (string, error)) (*
 			return m, nil
 		}
 		r.ID = "hls-0"
-		r.Type = TrackMuxed
-		r.Label = describeRendition(0, 0, TrackMuxed, "")
 		m.Live = r.live
 		if m.Live {
 			m.Refusal = "this is a live stream, which has no end to download"
 			return m, nil
 		}
+		if r.subtitles {
+			// Downloading this would produce a file with no audio or video in
+			// it, which ffmpeg only reports much later and obscurely. Saying so
+			// here points at the master playlist, which is what was wanted.
+			m.Refusal = "this playlist contains subtitles, not video. " +
+				"Pick the stream's main playlist instead"
+			return m, nil
+		}
+		r.Type = TrackMuxed
+		r.Label = describeRendition(0, 0, TrackMuxed, "")
 		m.Renditions = []Rendition{r.Rendition}
 		return m, nil
 	}
@@ -209,6 +217,15 @@ func parseMasterPlaylist(body string, base *url.URL) (variants []variant, media 
 type mediaPlaylist struct {
 	Rendition
 	live bool
+	// subtitles is set when the segments are text cues rather than media. Such
+	// a playlist is a legitimate part of a stream but is not something that can
+	// be downloaded as a video.
+	subtitles bool
+}
+
+// textSegmentExtensions are the segment types that carry subtitles.
+var textSegmentExtensions = map[string]bool{
+	"vtt": true, "webvtt": true, "srt": true, "ttml": true, "dfxp": true,
 }
 
 func parseMediaPlaylist(body string, base *url.URL) (mediaPlaylist, string) {
@@ -265,9 +282,14 @@ func parseMediaPlaylist(body string, base *url.URL) (mediaPlaylist, string) {
 				Duration:  nextDuration,
 				ByteRange: nextRange,
 			}
-			if strings.Contains(strings.ToLower(pathOf(seg.URL)), ".m4s") ||
-				strings.HasSuffix(strings.ToLower(pathOf(seg.URL)), ".mp4") {
+			segPath := strings.ToLower(pathOf(seg.URL))
+			if strings.Contains(segPath, ".m4s") || strings.HasSuffix(segPath, ".mp4") {
 				out.Container = "mp4"
+			}
+			if dot := strings.LastIndex(segPath, "."); dot >= 0 {
+				if textSegmentExtensions[segPath[dot+1:]] {
+					out.subtitles = true
+				}
 			}
 			out.Segments = append(out.Segments, seg)
 			out.Duration += nextDuration

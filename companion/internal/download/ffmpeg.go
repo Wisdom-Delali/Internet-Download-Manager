@@ -92,6 +92,16 @@ func remux(ctx context.Context, video, audio, dest string) error {
 		if detail == "" {
 			detail = err.Error()
 		}
+		// ffmpeg's own wording for this case names the symptom and not the
+		// cause, which sends people looking in the wrong place.
+		if strings.Contains(detail, "does not contain any stream") ||
+			strings.Contains(detail, "Invalid data found") {
+			return fmt.Errorf(
+				"the downloaded segments contain no playable audio or video. "+
+					"That usually means the stream is encrypted, so the segments "+
+					"cannot be read without its key, which this tool does not do. "+
+					"(ffmpeg said: %s)", detail)
+		}
 		return fmt.Errorf("ffmpeg could not assemble the file: %s", detail)
 	}
 	return nil

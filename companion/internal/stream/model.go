@@ -25,9 +25,10 @@ const (
 type TrackType string
 
 const (
-	TrackMuxed TrackType = "muxed"
-	TrackVideo TrackType = "video"
-	TrackAudio TrackType = "audio"
+	TrackMuxed    TrackType = "muxed"
+	TrackVideo    TrackType = "video"
+	TrackAudio    TrackType = "audio"
+	TrackSubtitle TrackType = "subtitle"
 )
 
 // Segment is one fetchable piece of a rendition. Order is significant: the
@@ -94,6 +95,10 @@ func (m *Manifest) Rendition(id string) (*Rendition, bool) {
 // Playable lists the renditions a user may pick: muxed and video-only ones.
 // Audio renditions exist to be paired with a video, not chosen on their own,
 // unless the stream has no video at all.
+//
+// Subtitle tracks are never offered. They are a playlist of text cues, and
+// downloading one produces a file with no audio or video in it at all, which
+// surfaces much later as an unhelpful failure to assemble.
 func (m *Manifest) Playable() []Rendition {
 	var out []Rendition
 	var audioOnly []Rendition

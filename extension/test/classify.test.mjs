@@ -105,3 +105,34 @@ test('query strings do not break extension detection', () => {
   assert.equal(filenameOf(new URL('https://x.test/a/My%20Video.mp4?t=1')), 'My Video.mp4');
   assert.equal(hit('https://cdn.test/a/video.mp4?token=xyz&e=123', 'video/mp4', 5e6).kind, 'video');
 });
+
+test('a stream\u2019s own sidecar files are not offered as video', () => {
+  // Taken from a real page: the subtitle and thumbnail tracks sit on the same
+  // /hls/ path as the segments and are served as octet-stream, so the manifest
+  // hint matched them and every subtitle was offered as a video.
+  const base = 'https://cdn.test/hls/3d24f5ad-4e9d-40bb-af78-f85f3b20525f';
+  const cases = [
+    `${base}/subtitle/eng-3/subs-0000.vtt?token=abc`,
+    `${base}/thumbnails/thumbnails.vtt`,
+    `${base}/storage/enc.key`,
+    `${base}/poster.jpg`,
+  ];
+  for (const url of cases) {
+    assert.equal(miss(url, 'application/octet-stream', 30_000).rejected, 'not-media', url);
+  }
+});
+
+test('real playlists on the same path are still offered', () => {
+  // The counterpart: the fix must not stop the actual manifests being found.
+  const v = hit(
+    'https://site.test/playlist/779794?cf=1&token=4423c12b',
+    'application/vnd.apple.mpegurl',
+    485,
+  );
+  assert.equal(v.manifest, true);
+  assert.equal(v.confidence, 'confirmed');
+
+  const hinted = hit('https://cdn.test/hls/abc/index?token=x', 'application/octet-stream');
+  assert.equal(hinted.manifest, true);
+  assert.equal(hinted.confidence, 'probable');
+});

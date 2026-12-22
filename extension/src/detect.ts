@@ -429,6 +429,19 @@ const MANIFEST_HINTS = [
   /[?&](type|format)=(hls|dash|m3u8|mpd)\b/i,
 ];
 
+/**
+ * Extensions that are never a manifest, however manifest-like the rest of the
+ * URL looks. A path containing /hls/ is a strong hint, but a stream's own
+ * subtitle, thumbnail and key files sit on that same path and are not
+ * playlists. Without this, every subtitle track is offered as a video.
+ */
+const NEVER_MANIFEST_EXTENSIONS = new Set([
+  'vtt', 'srt', 'ass', 'ssa', 'ttml', 'dfxp', 'sbv', 'sub',
+  'key', 'bin', 'jpg', 'jpeg', 'png', 'webp', 'gif', 'svg',
+  'js', 'css', 'html', 'htm', 'woff', 'woff2', 'ttf', 'wasm',
+  'ts', 'm4s', 'aac', 'mp4', 'm4a', 'webm',
+]);
+
 /** Content types that are a manifest beyond doubt. */
 function isManifestType(type: string): boolean {
   return (
@@ -487,7 +500,13 @@ export function classify(
   // 2. A manifest the URL strongly suggests, served with an unhelpful type.
   //    Worth listing: the companion reads the body and reports the truth, so a
   //    false positive costs one request, while a miss costs the whole feature.
-  if (VAGUE_TYPES.has(type) && MANIFEST_HINTS.some((re) => re.test(full))) {
+  //    An extension that rules a manifest out wins over the hint, so a
+  //    stream's own subtitles and thumbnails are not offered as video.
+  if (
+    VAGUE_TYPES.has(type) &&
+    !NEVER_MANIFEST_EXTENSIONS.has(ext) &&
+    MANIFEST_HINTS.some((re) => re.test(full))
+  ) {
     return { kind: 'stream', filename, manifest: true, confidence: 'probable' };
   }
 

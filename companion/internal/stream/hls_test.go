@@ -278,3 +278,44 @@ rel/seg2.ts
 		}
 	}
 }
+
+// TestSubtitlePlaylistIsRefused covers a real case: a stream's subtitle
+// playlist is a valid m3u8 that lists .vtt cues. Offering it as a video
+// produced a download that assembled into a file with no audio or video, which
+// ffmpeg reported obscurely long after the fact.
+func TestSubtitlePlaylistIsRefused(t *testing.T) {
+	body := `#EXTM3U
+#EXT-X-TARGETDURATION:30
+#EXTINF:30.0,
+subs-0000.vtt
+#EXTINF:30.0,
+subs-0001.vtt
+#EXT-X-ENDLIST`
+	m, err := ParseHLS(body, "https://cdn.test/hls/abc/subtitle/eng-3/index.m3u8", nil)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if m.Refusal == "" {
+		t.Fatal("a subtitle playlist must be refused rather than downloaded as video")
+	}
+	if !strings.Contains(m.Refusal, "subtitles") {
+		t.Errorf("refusal should name the cause, got %q", m.Refusal)
+	}
+	if len(m.Playable()) != 0 {
+		t.Error("a refused manifest must offer nothing")
+	}
+}
+
+// The counterpart: an ordinary media playlist must still be downloadable.
+func TestMediaPlaylistWithTsSegmentsIsStillOffered(t *testing.T) {
+	m, err := ParseHLS(mediaPlaylistVOD, "https://cdn.test/v/index.m3u8", nil)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if m.Refusal != "" {
+		t.Fatalf("unexpected refusal: %s", m.Refusal)
+	}
+	if len(m.Playable()) != 1 {
+		t.Fatalf("expected one playable rendition, got %d", len(m.Playable()))
+	}
+}
