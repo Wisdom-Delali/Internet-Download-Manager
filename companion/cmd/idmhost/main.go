@@ -61,6 +61,7 @@ type host struct {
 
 func main() {
 	probeURL := flag.String("probe", "", "probe a URL for range support and exit")
+	checkURL := flag.String("check", "", "report whether a URL can be downloaded, and how")
 	streamURL := flag.String("stream", "", "list the qualities of an HLS or DASH manifest and exit")
 	getStream := flag.String("get-stream", "", "download an HLS or DASH manifest and exit")
 	quality := flag.String("quality", "", "rendition id to download with -get-stream (default: best)")
@@ -77,6 +78,8 @@ func main() {
 		runProbe(*probeURL)
 	case *getURL != "":
 		runGet(*getURL, *conns, *outDir)
+	case *checkURL != "":
+		runCheck(*checkURL)
 	case *streamURL != "":
 		runStreamProbe(*streamURL)
 	case *getStream != "":
@@ -169,7 +172,7 @@ func (h *host) onUpdate(s download.Snapshot) {
 
 func (h *host) handle(req request) {
 	timeout := 60 * time.Second
-	if req.Type == "probeStream" || req.Type == "startStream" {
+	if req.Type == "probeStream" || req.Type == "startStream" || req.Type == "check" {
 		// A stream probe fetches the master playlist and then one media
 		// playlist per variant, so it needs more room than a single request.
 		timeout = 180 * time.Second
@@ -222,6 +225,20 @@ func (h *host) dispatch(ctx context.Context, req request) (any, error) {
 			return nil, errors.New("url is required")
 		}
 		return h.mgr.Client().ProbeURL(ctx, p.URL, p.Headers)
+
+	case "check":
+		var p struct {
+			URL     string           `json:"url"`
+			Headers download.Headers `json:"headers"`
+		}
+		if err := json.Unmarshal(req.Payload, &p); err != nil {
+			return nil, err
+		}
+		prefs := h.st.Prefs()
+		if !prefs.ForwardCreds {
+			p.Headers = stripCredentials(p.Headers)
+		}
+		return h.mgr.Check(ctx, p.URL, p.Headers)
 
 	case "probeStream":
 		var p struct {
@@ -519,5 +536,59 @@ func runGetStream(url, quality string, conns int, outDir string) {
 		case download.StateError, download.StateCanceled:
 			os.Exit(1)
 		}
+	}
+}
+
+// runCheck reports what a URL is and whether it can be fetched, which is the
+// quickest way to answer "why will this not download?" without the browser.
+func runCheck(url string) {
+	mgr := download.NewManager(nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+
+	result, err := mgr.Check(ctx, url, nil)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "cannot check that URL:", err)
+		os.Exit(1)
+	}
+
+	fmt.Printf("url:      %s\n", result.URL)
+	if result.FinalURL != result.URL {
+		fmt.Printf("resolved: %s\n", result.FinalURL)
+	}
+	fmt.Printf("kind:     %s\n", result.Kind)
+	if result.ContentType != "" {
+		fmt.Printf("type:     %s\n", result.ContentType)
+	}
+	fmt.Printf("verdict:  %s\n", result.Summary)
+	if result.Detail != "" {
+		fmt.Printf("note:     %s\n", result.Detail)
+	}
+
+	switch result.Kind {
+	case "file":
+		if f := result.File; f != nil {
+			fmt.Printf("size:     %s\n", download.HumanBytes(f.Size))
+			fmt.Printf("ranges:   %v\n", f.Segmentable)
+			fmt.Printf("resume:   %v\n", f.Resumable)
+			fmt.Printf("name:     %s\n", f.Filename)
+		}
+	case "stream":
+		for _, r := range result.Renditions {
+			size := ""
+			if r.EstimatedBytes > 0 {
+				size = "  ~" + download.HumanBytes(r.EstimatedBytes)
+			}
+			audio := ""
+			if r.AudioID != "" {
+				audio = "  +audio"
+			}
+			fmt.Printf("  %-12s %-22s %4d segments%s%s\n",
+				r.ID, r.Label, len(r.Segments), size, audio)
+		}
+	}
+
+	if !result.Downloadable {
+		os.Exit(2)
 	}
 }

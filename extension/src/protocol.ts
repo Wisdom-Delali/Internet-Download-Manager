@@ -65,6 +65,24 @@ export interface StreamProbe {
   hasFFmpeg: boolean;
 }
 
+/** The verdict on a URL the user pasted in. */
+export interface CheckResult {
+  url: string;
+  finalUrl: string;
+  kind: 'file' | 'stream' | 'unknown';
+  downloadable: boolean;
+  /** A single line stating the verdict. */
+  summary: string;
+  /** Explains a refusal, or adds what else is worth knowing. */
+  detail?: string;
+  filename: string;
+  contentType?: string;
+  file?: ProbeResult;
+  stream?: StreamManifest;
+  renditions?: Rendition[];
+  hasFFmpeg: boolean;
+}
+
 /** Request headers captured from the tab's own request for this URL. */
 export type ForwardedHeaders = Record<string, string>;
 
@@ -155,7 +173,8 @@ export type HostRequestType =
   | 'setPrefs'
   | 'reveal'
   | 'probeStream'
-  | 'startStream';
+  | 'startStream'
+  | 'check';
 
 export interface HostRequest {
   id: string;
@@ -188,6 +207,9 @@ export function isHostEvent(msg: unknown): msg is HostEvent {
 export type UiMessage =
   | { kind: 'getState'; tabId?: number }
   | { kind: 'start'; itemId: string }
+  | { kind: 'checkUrl'; url: string }
+  | { kind: 'startUrl'; url: string; filename: string }
+  | { kind: 'startStreamUrl'; url: string; renditionId: string; filename: string }
   | { kind: 'probeStream'; itemId: string }
   | { kind: 'startStream'; itemId: string; renditionId: string }
   | { kind: 'pause'; downloadId: string }

@@ -1,4 +1,5 @@
 import type {
+  CheckResult,
   DetectStats,
   DownloadSnapshot,
   Observation,
@@ -762,6 +763,112 @@ function shortUrl(raw: string): string {
   }
 }
 
+/**
+ * Checks a pasted URL and shows what the companion made of it.
+ *
+ * The verdict is rendered whether or not the URL can be downloaded: being told
+ * plainly that a stream is encrypted, or that a server refused the request, is
+ * the point of the feature, not a failure of it.
+ */
+async function checkPastedUrl(url: string): Promise<void> {
+  const card = need<HTMLDivElement>('add-url-result');
+  const go = need<HTMLButtonElement>('add-url-go');
+
+  card.hidden = false;
+  card.className = 'checkcard is-busy';
+  card.replaceChildren(el('div', 'checkcard__verdict', 'Checking\u2026'));
+  go.disabled = true;
+
+  let result: CheckResult;
+  try {
+    result = await send<CheckResult>({ kind: 'checkUrl', url });
+  } catch (e) {
+    card.className = 'checkcard is-bad';
+    card.replaceChildren(
+      el('div', 'checkcard__verdict', 'Could not check that URL'),
+      el('p', 'checkcard__detail', e instanceof Error ? e.message : String(e)),
+    );
+    return;
+  } finally {
+    go.disabled = false;
+  }
+
+  renderCheckResult(card, result);
+}
+
+function renderCheckResult(card: HTMLDivElement, result: CheckResult): void {
+  card.className = `checkcard${result.downloadable ? '' : ' is-bad'}`;
+  card.replaceChildren();
+
+  card.appendChild(el('div', 'checkcard__verdict', result.summary));
+  if (result.detail) {
+    card.appendChild(el('p', 'checkcard__detail', result.detail));
+  }
+
+  if (result.kind === 'file' && result.downloadable) {
+    const name = el('div', 'checkcard__name', result.filename);
+    name.title = result.finalUrl || result.url;
+    card.appendChild(name);
+
+    const go = el('button', 'btn btn--sm btn--primary');
+    go.type = 'button';
+    go.textContent = 'Download';
+    go.addEventListener('click', () => {
+      void startChecked(go, { kind: 'startUrl', url: result.url, filename: result.filename });
+    });
+    card.appendChild(go);
+    return;
+  }
+
+  if (result.kind === 'stream' && result.downloadable && result.renditions?.length) {
+    const row = el('div', 'checkcard__row');
+    const select = el('select', 'picker__select');
+    for (const r of result.renditions) {
+      const option = el('option');
+      option.value = r.id;
+      option.textContent = renditionLabel(r);
+      select.appendChild(option);
+    }
+    select.selectedIndex = 0;
+    row.appendChild(select);
+
+    const go = el('button', 'btn btn--sm btn--primary');
+    go.type = 'button';
+    go.textContent = 'Download';
+    go.addEventListener('click', () => {
+      void startChecked(go, {
+        kind: 'startStreamUrl',
+        url: result.url,
+        renditionId: select.value,
+        filename: result.filename,
+      });
+    });
+    row.appendChild(go);
+    card.appendChild(row);
+  }
+}
+
+/** Shared start-and-report path for both kinds of checked URL. */
+async function startChecked(button: HTMLButtonElement, msg: UiMessage): Promise<void> {
+  button.disabled = true;
+  button.textContent = 'Starting';
+  try {
+    await send<DownloadSnapshot>(msg);
+    need<HTMLDivElement>('add-url-result').hidden = true;
+    need<HTMLInputElement>('add-url-input').value = '';
+    switchView('queue');
+    await refresh();
+  } catch (e) {
+    button.disabled = false;
+    button.textContent = 'Download';
+    const card = need<HTMLDivElement>('add-url-result');
+    card.classList.add('is-bad');
+    card.appendChild(
+      el('p', 'checkcard__detail', e instanceof Error ? e.message : String(e)),
+    );
+  }
+}
+
 function renderCompanion(): void {
   const warn = need<HTMLDivElement>('companion-warning');
   if (state?.companion) {
@@ -823,6 +930,20 @@ function wireUp(): void {
   for (const tab of document.querySelectorAll<HTMLButtonElement>('.tab')) {
     tab.addEventListener('click', () => switchView(tab.dataset['view'] ?? 'media'));
   }
+
+  need<HTMLFormElement>('add-url-form').addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const input = need<HTMLInputElement>('add-url-input');
+    const url = input.value.trim();
+    if (!url) return;
+    void checkPastedUrl(url);
+  });
+
+  // Hide a stale verdict as soon as the URL is edited, so the card never
+  // describes something other than what is in the box.
+  need<HTMLInputElement>('add-url-input').addEventListener('input', () => {
+    need<HTMLDivElement>('add-url-result').hidden = true;
+  });
 
   const rescan = need<HTMLButtonElement>('rescan');
   rescan.addEventListener('click', () => {

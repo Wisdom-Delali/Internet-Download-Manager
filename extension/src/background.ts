@@ -10,6 +10,7 @@ import {
   type Observation,
 } from './detect.js';
 import type {
+  CheckResult,
   DownloadSnapshot,
   StreamProbe,
   HistoryEntry,
@@ -375,6 +376,15 @@ async function handleUiMessage(
     case 'start':
       return startDownload(msg.itemId);
 
+    case 'checkUrl':
+      return checkUrl(msg.url);
+
+    case 'startUrl':
+      return startUrl(msg.url, msg.filename);
+
+    case 'startStreamUrl':
+      return startStreamUrl(msg.url, msg.renditionId, msg.filename);
+
     case 'probeStream':
       return probeStream(msg.itemId);
 
@@ -481,6 +491,57 @@ async function startDownload(id: string): Promise<DownloadSnapshot> {
   else downloads.push(snap);
   updateBadge();
   return snap;
+}
+
+/**
+ * Checks a URL the user pasted in. Headers already captured for that exact URL
+ * are reused, so a link copied out of a signed-in page behaves the same as one
+ * started from the detected list.
+ */
+async function checkUrl(url: string): Promise<CheckResult> {
+  return port.request<CheckResult>('check', {
+    url,
+    headers: registry.headersFor(url),
+  });
+}
+
+/** Starts a direct download for a pasted URL. */
+async function startUrl(url: string, filename: string): Promise<DownloadSnapshot> {
+  const snap = await port.request<DownloadSnapshot>('start', {
+    id: `url-${Date.now().toString(36)}`,
+    url,
+    headers: registry.headersFor(url),
+    filename,
+    connections: prefs?.connections ?? 0,
+  });
+  rememberDownload(snap);
+  return snap;
+}
+
+/** Starts a stream download for a pasted manifest URL. */
+async function startStreamUrl(
+  url: string,
+  renditionId: string,
+  filename: string,
+): Promise<DownloadSnapshot> {
+  const snap = await port.request<DownloadSnapshot>('startStream', {
+    id: `url-${Date.now().toString(36)}`,
+    manifestUrl: url,
+    renditionId,
+    headers: registry.headersFor(url),
+    filename: titleToFilename(filename),
+    connections: prefs?.connections ?? 0,
+  });
+  rememberDownload(snap);
+  return snap;
+}
+
+/** Adds or replaces a download in the mirrored list. */
+function rememberDownload(snap: DownloadSnapshot): void {
+  const at = downloads.findIndex((d) => d.id === snap.id);
+  if (at >= 0) downloads[at] = snap;
+  else downloads.push(snap);
+  updateBadge();
 }
 
 /**

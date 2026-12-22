@@ -161,6 +161,57 @@ main { overflow-y: auto; flex: 1; }
 .notice--error strong { color: var(--danger); }
 .notice--info { background: var(--warn-bg); border-color: var(--warn-border); }
 
+/* --- Add URL ------------------------------------------------------------ */
+
+.addurl {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.addurl__input {
+  flex: 1;
+  min-width: 0;
+  font: inherit;
+  font-size: 12.5px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  color: var(--text);
+}
+
+.addurl__input::placeholder { color: var(--text-faint); }
+.addurl__input:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; border-color: var(--accent); }
+
+.checkcard {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  padding: 9px 10px;
+  margin-bottom: 10px;
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.checkcard.is-bad { background: var(--danger-bg); border-color: color-mix(in srgb, var(--danger) 35%, transparent); }
+.checkcard.is-busy { opacity: 0.7; }
+.checkcard__verdict { font-weight: 600; line-height: 1.35; }
+.checkcard.is-bad .checkcard__verdict { color: var(--danger); }
+.checkcard__detail { margin: 0; color: var(--text-dim); line-height: 1.45; }
+
+.checkcard__name {
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 11px;
+  color: var(--text-faint);
+  word-break: break-all;
+}
+
+.checkcard__row { display: flex; gap: 6px; align-items: center; }
+.checkcard__row .picker__select { flex: 1; min-width: 0; }
+
 /* --- Item rows ---------------------------------------------------------- */
 
 .item {

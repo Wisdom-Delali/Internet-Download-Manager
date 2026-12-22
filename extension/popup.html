@@ -27,6 +27,19 @@
 
     <main>
       <section id="view-media" class="view is-active">
+        <form id="add-url-form" class="addurl">
+          <input
+            type="url"
+            id="add-url-input"
+            class="addurl__input"
+            placeholder="Paste a URL to check"
+            spellcheck="false"
+            autocomplete="off"
+          />
+          <button type="submit" class="btn btn--primary btn--sm" id="add-url-go">Check</button>
+        </form>
+        <div id="add-url-result" class="checkcard" hidden></div>
+
         <ul id="media-list" class="list"></ul>
         <p id="media-empty" class="empty" hidden></p>
         <div id="ffmpeg-note" class="notice notice--info" hidden>

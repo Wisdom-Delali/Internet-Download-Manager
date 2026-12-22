@@ -18,6 +18,9 @@ lands. They talk over Chrome Native Messaging.
   is recorded next to the part file and picked up on the next start.
 - Forwards the cookies and headers the tab itself used, so media behind a
   sign-in downloads rather than returning 403.
+- **Add URL.** Paste any link to have the companion check it and say what it
+  is: a direct file, an HLS or DASH stream, or something it cannot take, with
+  the reason. If it can be taken, it starts from the same panel.
 - Preferences for save folder and connection count, plus download history.
 - **HLS and DASH streams.** Manifests are parsed, the available qualities are
   listed with size estimates, and segments are fetched in parallel and remuxed
@@ -110,6 +113,7 @@ The host runs standalone, which is the quickest way to check a stubborn URL:
 companion\bin\idmhost.exe -probe https://example.com/video.mp4
 companion\bin\idmhost.exe -get https://example.com/video.mp4 -n 8 -o C:\Temp
 
+companion\bin\idmhost.exe -check https://example.com/some/link
 companion\bin\idmhost.exe -stream https://example.com/master.m3u8
 companion\bin\idmhost.exe -get-stream https://example.com/master.m3u8 -quality hls-3 -o C:\Temp
 ```
@@ -117,7 +121,10 @@ companion\bin\idmhost.exe -get-stream https://example.com/master.m3u8 -quality h
 `-probe` reports whether ranges are genuinely supported, the size, the
 validator, and if not segmentable, why not. `-stream` lists a manifest's
 qualities, or the reason it is refused, which is the quickest way to tell
-whether a page's video can be downloaded at all.
+whether a page's video can be downloaded at all. `-check` is the same question
+asked without knowing the answer first: it probes the URL, sniffs the body when
+the content type is too vague to settle it, and reports which of the two the
+link is, or why it is neither.
 
 ```powershell
 cd companion
