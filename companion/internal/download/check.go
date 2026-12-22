@@ -8,7 +8,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/wudis/idm/companion/internal/stream"
+	"github.com/Wisdom-Delali/Internet-Download-Manager/companion/internal/stream"
 )
 
 // sniffBytes is how much of a resource is read to tell a playlist from a media

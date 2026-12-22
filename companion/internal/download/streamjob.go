@@ -14,7 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/wudis/idm/companion/internal/stream"
+	"github.com/Wisdom-Delali/Internet-Download-Manager/companion/internal/stream"
 )
 
 // StreamSuffix names the working directory that holds a stream's segments
