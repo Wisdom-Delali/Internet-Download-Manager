@@ -13,6 +13,7 @@
           Queue <span class="count" id="queue-count" hidden></span>
         </button>
         <button class="tab" role="tab" data-view="settings" aria-selected="false">Settings</button>
+        <button class="tab" role="tab" data-view="debug" aria-selected="false" title="What the detector saw on this page">Scan</button>
       </nav>
       <button class="icon-btn" id="rescan" title="Scan this page again" aria-label="Scan this page again">
         <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.6 8a5.6 5.6 0 1 1-1.7-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M13.5 1.5v3.2h-3.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -41,6 +42,15 @@
       <section id="view-queue" class="view">
         <ul id="queue-list" class="list"></ul>
         <p id="queue-empty" class="empty" hidden>Nothing in the queue.</p>
+      </section>
+
+      <section id="view-debug" class="view">
+        <p class="hint">
+          Every media-shaped response seen on this tab, and what was decided
+          about it. If the list above is empty, the answer is here.
+        </p>
+        <ul id="debug-list" class="list list--compact"></ul>
+        <p id="debug-empty" class="empty" hidden></p>
       </section>
 
       <section id="view-settings" class="view">

@@ -212,6 +212,20 @@ export interface DomMediaReport {
   duration: number | null;
 }
 
+/** One response the detector looked at, and what it decided about it. */
+export interface Observation {
+  url: string;
+  mime: string;
+  size: number | null;
+  /** The webRequest resource type, such as media or xmlhttprequest. */
+  type: string;
+  /** True when the request came from a worker and carried no tab id. */
+  fromWorker: boolean;
+  listed: boolean;
+  reason: string;
+  at: number;
+}
+
 /** The popup's whole view, assembled by the service worker. */
 export interface UiState {
   /** Null when the companion is unreachable. */

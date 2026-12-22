@@ -2,8 +2,11 @@ import { CompanionPort } from './host.js';
 import {
   MediaRegistry,
   classify,
+  isHit,
   itemFromDom,
   itemId,
+  reasonText,
+  type Observation,
 } from './detect.js';
 import type {
   DownloadSnapshot,
@@ -86,13 +89,86 @@ const MEDIA_TYPES: chrome.webRequest.ResourceType[] = [
   'media',
   'xmlhttprequest',
   'other',
+  // A direct navigation to a media file, and media loaded by a plugin-style
+  // element, are both legitimate and neither is 'media'.
+  'main_frame',
+  'sub_frame',
+  'object',
 ];
+
+/**
+ * Smallest response worth offering. The floor exists to drop tracking pixels
+ * and ad stings, not real media, so it is deliberately low: a short audio clip
+ * can legitimately be well under a megabyte.
+ */
+const MIN_MEDIA_BYTES = 16 * 1024;
+
+/**
+ * Recent origins seen per tab, used to attribute a request that carries no tab
+ * id of its own.
+ *
+ * Players increasingly fetch manifests and segments from a web worker or a
+ * service worker. Chrome reports those with tabId -1, so dropping them loses
+ * exactly the requests that matter most on a modern streaming page.
+ */
+const originToTab = new Map<string, number>();
+
+/** Resolves the tab a request belongs to, falling back to its initiator. */
+async function resolveTabId(details: {
+  tabId: number;
+  initiator?: string | undefined;
+  documentUrl?: string | undefined;
+}): Promise<number> {
+  if (details.tabId >= 0) {
+    const origin = details.initiator ?? originOf(details.documentUrl);
+    if (origin) originToTab.set(origin, details.tabId);
+    return details.tabId;
+  }
+
+  const origin = details.initiator ?? originOf(details.documentUrl);
+  if (origin) {
+    const known = originToTab.get(origin);
+    if (known !== undefined) return known;
+    // Ask Chrome which tab is showing this origin.
+    try {
+      const tabs = await chrome.tabs.query({ url: `${origin}/*` });
+      const match = tabs.find((t) => t.id !== undefined);
+      if (match?.id !== undefined) {
+        originToTab.set(origin, match.id);
+        return match.id;
+      }
+    } catch {
+      // A malformed origin pattern; fall through to the active tab.
+    }
+  }
+
+  // Last resort: the tab the user is looking at. A worker request with no
+  // usable initiator is far more likely to belong to the visible tab than to
+  // be discarded correctly.
+  try {
+    const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (active?.id !== undefined) return active.id;
+  } catch {
+    // No window; nothing to attribute to.
+  }
+  return -1;
+}
+
+function originOf(url: string | undefined): string | undefined {
+  if (!url) return undefined;
+  try {
+    return new URL(url).origin;
+  } catch {
+    return undefined;
+  }
+}
 
 chrome.webRequest.onBeforeSendHeaders.addListener(
   (details) => {
-    if (details.tabId < 0 || !details.requestHeaders) return;
+    if (!details.requestHeaders) return;
     // Captured for every candidate request, because at this point we do not yet
-    // know the content type. The registry bounds how many are kept.
+    // know the content type. Worker requests are kept too: their tab id is -1
+    // but their headers are exactly the ones a gated segment URL needs.
     registry.rememberHeaders(details.url, details.requestHeaders);
   },
   { urls: ['http://*/*', 'https://*/*'], types: MEDIA_TYPES },
@@ -102,7 +178,6 @@ chrome.webRequest.onBeforeSendHeaders.addListener(
 
 chrome.webRequest.onHeadersReceived.addListener(
   (details) => {
-    if (details.tabId < 0) return;
     void handleResponse(details);
   },
   { urls: ['http://*/*', 'https://*/*'], types: MEDIA_TYPES },
@@ -121,69 +196,94 @@ async function handleResponse(
   const size = lengthRaw ? Number.parseInt(lengthRaw, 10) : null;
   const sized = size !== null && Number.isFinite(size) && size > 0 ? size : null;
 
-  const hit = classify(details.url, mime, sized);
-  if (!hit) return;
+  const verdict = classify(details.url, mime, sized);
+
+  // Nothing media-shaped at all is not worth remembering: it would bury the
+  // diagnostics list under every script and stylesheet on the page.
+  if (!isHit(verdict) && verdict.rejected === 'not-media') return;
+
+  const fromWorker = details.tabId < 0;
+  const tabId = await resolveTabId(details);
+  if (tabId < 0) return;
 
   await registry.hydrate();
 
-  let pageUrlForManifest = '';
-  let tabTitleForManifest = '';
-  if (hit.manifest) {
-    // A manifest is a candidate in its own right: the segments behind it are
-    // the video. It is listed separately from direct files because picking one
-    // requires choosing a quality first.
-    registry.addManifest(details.tabId, details.url);
-    try {
-      const tab = await chrome.tabs.get(details.tabId);
-      pageUrlForManifest = tab.url ?? '';
-      tabTitleForManifest = tab.title ?? '';
-    } catch {
-      // The tab closed between the response and now.
-    }
-    registry.add(details.tabId, {
-      id: itemId(details.tabId, details.url),
+  const record = (listed: boolean, reason: string): void => {
+    registry.observe(tabId, {
       url: details.url,
-      kind: 'stream',
       mime: mime.split(';')[0]!.trim(),
-      size: null,
-      title: tabTitleForManifest || hit.filename,
-      filename: hit.filename,
-      source: 'network',
-      pageUrl: pageUrlForManifest,
-      tabId: details.tabId,
-      detectedAt: Date.now(),
+      size: sized,
+      type: String(details.type),
+      fromWorker,
+      listed,
+      reason,
+      at: Date.now(),
     });
-    updateBadge();
+  };
+
+  if (!isHit(verdict)) {
+    record(false, reasonText(verdict.rejected));
     return;
   }
-
-  // Tiny media responses are usually ads, beacons or poster audio stings.
-  if (sized !== null && sized < 64 * 1024) return;
 
   let pageUrl = '';
   let tabTitle = '';
   try {
-    const tab = await chrome.tabs.get(details.tabId);
+    const tab = await chrome.tabs.get(tabId);
     pageUrl = tab.url ?? '';
     tabTitle = tab.title ?? '';
   } catch {
     // The tab closed between the response and now.
   }
 
-  const item: MediaItem = {
-    id: itemId(details.tabId, details.url),
+  if (verdict.manifest) {
+    // A manifest is a candidate in its own right: the segments behind it are
+    // the video. It is listed separately from direct files because picking one
+    // requires choosing a quality first.
+    registry.addManifest(tabId, details.url);
+    registry.add(tabId, {
+      id: itemId(tabId, details.url),
+      url: details.url,
+      kind: 'stream',
+      mime: mime.split(';')[0]!.trim(),
+      size: null,
+      title: tabTitle || verdict.filename,
+      filename: verdict.filename,
+      source: 'network',
+      pageUrl,
+      tabId,
+      detectedAt: Date.now(),
+    });
+    record(
+      true,
+      verdict.confidence === 'confirmed'
+        ? 'stream manifest'
+        : 'probable stream manifest, to be confirmed when read',
+    );
+    updateBadge();
+    return;
+  }
+
+  // Tiny media responses are usually ads, beacons or poster audio stings.
+  if (sized !== null && sized < MIN_MEDIA_BYTES) {
+    record(false, reasonText('too-small'));
+    return;
+  }
+
+  registry.add(tabId, {
+    id: itemId(tabId, details.url),
     url: details.url,
-    kind: hit.kind,
+    kind: verdict.kind,
     mime: mime.split(';')[0]!.trim(),
     size: sized,
-    title: tabTitle || hit.filename,
-    filename: hit.filename,
+    title: tabTitle || verdict.filename,
+    filename: verdict.filename,
     source: 'network',
     pageUrl,
-    tabId: details.tabId,
+    tabId,
     detectedAt: Date.now(),
-  };
-  registry.add(details.tabId, item);
+  });
+  record(true, 'listed');
   updateBadge();
 }
 
@@ -392,7 +492,9 @@ function titleToFilename(title: string): string {
 }
 
 /** Assembles everything the popup renders in one round trip. */
-async function buildState(explicitTabId?: number): Promise<UiState & { manifests: string[] }> {
+async function buildState(
+  explicitTabId?: number,
+): Promise<UiState & { manifests: string[]; observations: Observation[] }> {
   let tabId = explicitTabId;
   let tabUrl = '';
   if (tabId === undefined) {
@@ -439,6 +541,7 @@ async function buildState(explicitTabId?: number): Promise<UiState & { manifests
     prefs,
     tabUrl,
     manifests: tab.manifests,
+    observations: [...(tab.observations ?? [])].reverse(),
   };
 }
 

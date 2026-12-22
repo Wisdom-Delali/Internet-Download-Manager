@@ -1,5 +1,6 @@
 import type {
   DownloadSnapshot,
+  Observation,
   Rendition,
   StreamProbe,
   HistoryEntry,
@@ -9,7 +10,7 @@ import type {
   UiState,
 } from './protocol.js';
 
-type FullState = UiState & { manifests: string[] };
+type FullState = UiState & { manifests: string[]; observations: Observation[] };
 
 /** Sends a message to the service worker and unwraps its reply. */
 async function send<T>(msg: UiMessage): Promise<T> {
@@ -143,8 +144,11 @@ function renderMedia(): void {
 
   if (items.length === 0) {
     emptyNote.hidden = false;
+    const seen = state?.observations?.length ?? 0;
     emptyNote.textContent =
-      'No media detected yet. Start playback, then scan the page again.';
+      seen > 0
+        ? `Nothing offered, though ${seen} media responses were seen. Open Scan to see why each was skipped.`
+        : 'No media detected yet. Start playback, then scan the page again.';
     return;
   }
   emptyNote.hidden = true;
@@ -532,6 +536,72 @@ async function renderHistory(): Promise<void> {
   }
 }
 
+/**
+ * Lists what the detector saw. The point is to make an empty media list
+ * explainable: a page can show nothing because no media was requested, or
+ * because everything was filtered, and only this tells them apart.
+ */
+function renderDebug(): void {
+  const list = need<HTMLUListElement>('debug-list');
+  const emptyNote = need<HTMLParagraphElement>('debug-empty');
+  list.replaceChildren();
+
+  const observations = state?.observations ?? [];
+  if (observations.length === 0) {
+    emptyNote.hidden = false;
+    emptyNote.textContent =
+      'Nothing media-shaped has been requested by this tab yet. Start playback, then look again. If the page plays video and this stays empty, the player is fetching through a channel the extension cannot observe.';
+    return;
+  }
+  emptyNote.hidden = true;
+
+  const listed = observations.filter((o) => o.listed).length;
+  const summary = el(
+    'p',
+    'hint',
+    `${observations.length} responses seen, ${listed} offered.`,
+  );
+  list.appendChild(summary);
+
+  for (const o of observations.slice(0, 200)) {
+    const li = el('li', `obs${o.listed ? ' is-listed' : ''}`);
+    li.appendChild(el('span', 'obs__dot'));
+
+    const body = el('div');
+    const url = el('div', 'obs__url', shortUrl(o.url));
+    url.title = o.url;
+    body.appendChild(url);
+
+    const meta = el('div', 'obs__meta');
+    meta.appendChild(
+      document.createTextNode(
+        [o.listed ? 'offered' : `skipped: ${o.reason}`, o.mime || 'no type', bytes(o.size)]
+          .filter(Boolean)
+          .join(' \u00b7 '),
+      ),
+    );
+    if (o.fromWorker) meta.appendChild(el('span', 'obs__tag', 'worker'));
+    meta.appendChild(el('span', 'obs__tag', o.type));
+    body.appendChild(meta);
+
+    li.appendChild(body);
+    list.appendChild(li);
+  }
+}
+
+/** Trims a URL to something readable in a 400px popup without losing the part
+ * that identifies it. */
+function shortUrl(raw: string): string {
+  try {
+    const u = new URL(raw);
+    const tail = u.pathname.length > 60 ? '\u2026' + u.pathname.slice(-58) : u.pathname;
+    const query = u.search.length > 30 ? u.search.slice(0, 28) + '\u2026' : u.search;
+    return u.host + tail + query;
+  } catch {
+    return raw.slice(0, 100);
+  }
+}
+
 function renderCompanion(): void {
   const warn = need<HTMLDivElement>('companion-warning');
   if (state?.companion) {
@@ -548,6 +618,10 @@ function renderAll(): void {
   renderMedia();
   renderQueue();
   renderPrefs();
+  // Only redrawn while visible: it is a long list and the poll is frequent.
+  if (document.getElementById('view-debug')?.classList.contains('is-active')) {
+    renderDebug();
+  }
 }
 
 // --- views ----------------------------------------------------------------
@@ -562,6 +636,7 @@ function switchView(view: string): void {
     section.classList.toggle('is-active', section.id === `view-${view}`);
   }
   if (view === 'settings') void renderHistory();
+  if (view === 'debug') renderDebug();
 }
 
 // --- lifecycle ------------------------------------------------------------

@@ -1,5 +1,6 @@
 import type {
   DomMediaReport,
+  Observation,
   ForwardedHeaders,
   MediaItem,
   MediaKind,
@@ -59,7 +60,16 @@ export interface TabMedia {
   items: MediaItem[];
   /** Manifest URLs seen on this tab, to explain the unsupported case. */
   manifests: string[];
+  /** Every media-ish response seen, with what was decided about it. This is
+   * what makes an empty list explainable: without it, "nothing detected" and
+   * "detected and filtered out" are indistinguishable. */
+  observations?: Observation[];
 }
+
+export type { Observation };
+
+/** Cap on remembered observations per tab. */
+const MAX_OBSERVATIONS = 300;
 
 interface Registry {
   tabs: Record<number, TabMedia>;
@@ -68,6 +78,8 @@ interface Registry {
 }
 
 const empty = (): Registry => ({ tabs: {}, headers: {}, headerOrder: [] });
+
+const emptyTab = (): TabMedia => ({ items: [], manifests: [], observations: [] });
 
 /**
  * The detection registry.
@@ -135,7 +147,7 @@ export class MediaRegistry {
   /** Adds a candidate, replacing any earlier entry for the same URL on the
    * same tab so a reloaded page does not duplicate its media. */
   add(tabId: number, item: MediaItem): void {
-    const tab = this.data.tabs[tabId] ?? { items: [], manifests: [] };
+    const tab = this.data.tabs[tabId] ?? emptyTab();
     const existing = tab.items.findIndex((i) => i.url === item.url);
     if (existing >= 0) {
       // Prefer the richer record: a DOM hit carries a real title, a network
@@ -158,11 +170,29 @@ export class MediaRegistry {
   }
 
   addManifest(tabId: number, url: string): void {
-    const tab = this.data.tabs[tabId] ?? { items: [], manifests: [] };
+    const tab = this.data.tabs[tabId] ?? emptyTab();
     if (!tab.manifests.includes(url)) {
       tab.manifests.push(url);
       if (tab.manifests.length > 20) tab.manifests.shift();
     }
+    this.data.tabs[tabId] = tab;
+    this.scheduleFlush();
+  }
+
+  /** Records what the detector saw and decided, for the diagnostics view. */
+  observe(tabId: number, o: Observation): void {
+    const tab = this.data.tabs[tabId] ?? emptyTab();
+    const list = tab.observations ?? [];
+    // Collapse repeats: a player re-requests the same URL constantly and the
+    // list would otherwise be one segment URL three hundred times.
+    const at = list.findIndex((x) => x.url === o.url);
+    if (at >= 0) {
+      list[at] = o;
+    } else {
+      list.push(o);
+      if (list.length > MAX_OBSERVATIONS) list.splice(0, list.length - MAX_OBSERVATIONS);
+    }
+    tab.observations = list;
     this.data.tabs[tabId] = tab;
     this.scheduleFlush();
   }
@@ -178,7 +208,7 @@ export class MediaRegistry {
   }
 
   forTab(tabId: number): TabMedia {
-    return this.data.tabs[tabId] ?? { items: [], manifests: [] };
+    return this.data.tabs[tabId] ?? emptyTab();
   }
 
   findItem(tabId: number, itemId: string): MediaItem | undefined {
@@ -199,40 +229,146 @@ export class MediaRegistry {
   }
 }
 
-/** Classifies a response. Returns null when it is not downloadable media. */
+/** Why a response was not offered, for the diagnostics view. */
+export type RejectReason =
+  | 'not-http'
+  | 'bad-url'
+  | 'stream-segment'
+  | 'not-media'
+  | 'too-small';
+
+export interface Classification {
+  kind: MediaKind;
+  filename: string;
+  manifest: boolean;
+  /** 'confirmed' when the content type or extension proves it; 'probable'
+   * when only the URL shape suggests it. A probable manifest is still listed,
+   * because the companion sniffs the body and will say if it was wrong. */
+  confidence: 'confirmed' | 'probable';
+}
+
+/**
+ * URL shapes that usually mean a streaming manifest even when the server
+ * gives no useful content type. Many players serve playlists from paths with
+ * no extension at all, such as /api/playlist?id=123, which is the single most
+ * common reason a page's video is not detected.
+ */
+const MANIFEST_HINTS = [
+  /\.m3u8(\b|$)/i,
+  /\.mpd(\b|$)/i,
+  /\bmaster\.m3u/i,
+  /\/manifest(\b|\/|$)/i,
+  /\bplaylist\.(m3u8?|json)\b/i,
+  /\/hls\//i,
+  /\/dash\//i,
+  /[?&](type|format)=(hls|dash|m3u8|mpd)\b/i,
+];
+
+/** Content types that are a manifest beyond doubt. */
+function isManifestType(type: string): boolean {
+  return (
+    type.includes('mpegurl') ||
+    type.includes('dash+xml') ||
+    type === 'application/x-mpegurl' ||
+    type === 'application/vnd.apple.mpegurl'
+  );
+}
+
+/** Types a manifest is commonly, and wrongly, served as. */
+const VAGUE_TYPES = new Set([
+  '',
+  'text/plain',
+  'application/json',
+  'application/octet-stream',
+  'binary/octet-stream',
+  'application/xml',
+  'text/xml',
+]);
+
+/**
+ * Classifies a response. Returns a Classification when the response is worth
+ * offering, or a reason when it is not.
+ *
+ * The order matters. A manifest is checked first, because a playlist can carry
+ * a name that otherwise looks like a segment. Segments are discarded next,
+ * since a page playing one video issues hundreds of them and listing each
+ * would bury the thing the user actually wants.
+ */
 export function classify(
   url: string,
   mime: string,
   size: number | null,
-): { kind: MediaKind; filename: string; manifest: boolean } | null {
+): Classification | { rejected: RejectReason } {
   let parsed: URL;
   try {
     parsed = new URL(url);
   } catch {
-    return null;
+    return { rejected: 'bad-url' };
   }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { rejected: 'not-http' };
+  }
 
   const ext = extensionOf(parsed.pathname);
   const filename = filenameOf(parsed);
   const type = mime.split(';')[0]!.trim().toLowerCase();
+  const full = parsed.pathname + parsed.search;
 
-  if (MANIFEST_EXTENSIONS.has(ext) || type.includes('mpegurl') || type.includes('dash+xml')) {
-    return { kind: 'stream', filename, manifest: true };
+  // 1. A manifest proven by its type or extension.
+  if (MANIFEST_EXTENSIONS.has(ext) || isManifestType(type)) {
+    return { kind: 'stream', filename, manifest: true, confidence: 'confirmed' };
   }
-  if (looksLikeStreamSegment(parsed, size)) return null;
 
-  if (type.startsWith('video/')) return { kind: 'video', filename, manifest: false };
-  if (type.startsWith('audio/')) return { kind: 'audio', filename, manifest: false };
+  // 2. A manifest the URL strongly suggests, served with an unhelpful type.
+  //    Worth listing: the companion reads the body and reports the truth, so a
+  //    false positive costs one request, while a miss costs the whole feature.
+  if (VAGUE_TYPES.has(type) && MANIFEST_HINTS.some((re) => re.test(full))) {
+    return { kind: 'stream', filename, manifest: true, confidence: 'probable' };
+  }
 
-  // MIME was unhelpful: fall back to the extension. Requiring a known media
-  // extension here is what keeps the list free of every image and script on
-  // the page.
+  if (looksLikeStreamSegment(parsed, size)) {
+    return { rejected: 'stream-segment' };
+  }
+
+  if (type.startsWith('video/')) {
+    return { kind: 'video', filename, manifest: false, confidence: 'confirmed' };
+  }
+  if (type.startsWith('audio/')) {
+    return { kind: 'audio', filename, manifest: false, confidence: 'confirmed' };
+  }
+
+  // 3. The type was unhelpful: fall back to the extension. Requiring a known
+  //    media extension here is what keeps the list free of every image and
+  //    script on the page.
   const byExt = MEDIA_EXTENSIONS[ext];
-  if (byExt && (type === '' || type === 'application/octet-stream' || type === 'binary/octet-stream')) {
-    return { kind: byExt, filename, manifest: false };
+  if (byExt && VAGUE_TYPES.has(type)) {
+    return { kind: byExt, filename, manifest: false, confidence: 'confirmed' };
   }
-  return null;
+
+  return { rejected: 'not-media' };
+}
+
+/** Narrows a classify result to a usable hit. */
+export function isHit(
+  v: Classification | { rejected: RejectReason },
+): v is Classification {
+  return !('rejected' in v);
+}
+
+/** Human wording for the diagnostics list. */
+export function reasonText(reason: RejectReason): string {
+  switch (reason) {
+    case 'stream-segment':
+      return 'looks like one segment of a stream';
+    case 'not-media':
+      return 'content type is not audio or video';
+    case 'too-small':
+      return 'too small to be real media';
+    case 'not-http':
+      return 'not an http or https URL';
+    case 'bad-url':
+      return 'URL could not be parsed';
+  }
 }
 
 export function extensionOf(pathname: string): string {
@@ -270,6 +406,7 @@ export function itemFromDom(
   report: DomMediaReport,
 ): MediaItem | null {
   const info = classify(report.url, '', null);
+  const hit = isHit(info) ? info : null;
   let parsed: URL;
   try {
     parsed = new URL(report.url);
@@ -278,11 +415,11 @@ export function itemFromDom(
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
 
-  const filename = info?.filename ?? filenameOf(parsed);
+  const filename = hit?.filename ?? filenameOf(parsed);
   return {
     id: itemId(tabId, report.url),
     url: report.url,
-    kind: report.kind !== 'unknown' ? report.kind : info?.kind ?? 'unknown',
+    kind: report.kind !== 'unknown' ? report.kind : hit?.kind ?? 'unknown',
     mime: '',
     size: null,
     title: report.title || filename,
