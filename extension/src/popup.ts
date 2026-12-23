@@ -11,6 +11,7 @@ import type {
   UiMessage,
   UiState,
 } from './protocol.js';
+import { mediaSignature } from './mediaview.js';
 
 type FullState = UiState & {
   manifests: string[];
@@ -138,10 +139,29 @@ function button(
 
 let state: FullState | null = null;
 
+let shownSignature: string | null = null;
+/** A rebuild was wanted while a picker was open, and still owes the user. */
+let mediaStale = false;
+
 function renderMedia(): void {
   const list = need<HTMLUListElement>('media-list');
+
+  const signature = mediaSignature(state);
+  if (signature === shownSignature) return;
+
+  // Rebuilding under an open picker would take the list of qualities away
+  // mid-selection, which the two-second poll made a certainty. Whatever
+  // arrived can wait until the user has closed it.
+  if (list.querySelector('.picker:not([hidden])')) {
+    mediaStale = true;
+    return;
+  }
+
   const emptyNote = need<HTMLParagraphElement>('media-empty');
   const ffmpegNote = need<HTMLDivElement>('ffmpeg-note');
+
+  shownSignature = signature;
+  mediaStale = false;
   list.replaceChildren();
 
   const items = state?.items ?? [];
@@ -209,8 +229,7 @@ function streamRow(item: MediaItem): HTMLLIElement {
 
   async function openPicker(): Promise<void> {
     if (!panel.hidden) {
-      panel.hidden = true;
-      show.textContent = 'Qualities';
+      closePicker();
       return;
     }
     show.disabled = true;
@@ -233,6 +252,15 @@ function streamRow(item: MediaItem): HTMLLIElement {
       show.disabled = false;
     }
   }
+
+  function closePicker(): void {
+    panel.hidden = true;
+    show.textContent = 'Qualities';
+    // Anything the poll found while this was open was held back.
+    if (mediaStale) renderMedia();
+  }
+
+  li.addEventListener('idm:picker-done', () => closePicker());
 
   return li;
 }
@@ -285,6 +313,9 @@ function renderPicker(panel: HTMLElement, item: MediaItem, probe: StreamProbe): 
           itemId: item.id,
           renditionId: select.value,
         });
+        panel.dispatchEvent(
+          new CustomEvent('idm:picker-done', { bubbles: true }),
+        );
         switchView('queue');
         await refresh();
       } catch (e) {
